@@ -22,6 +22,9 @@ htmlcov/
 # Claude Code
 CLAUDE.md
 
+# Local planning notes
+docs/plan/
+
 # OS
 .DS_Store
 Thumbs.db

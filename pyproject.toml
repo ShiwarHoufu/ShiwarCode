@@ -1,3 +1,11 @@
+# ShiwarCode 项目配置
+
+# ---- 声明如何构建 wheel/sdist ----
+[build-system]
+requires = ["uv_build>=0.12.17,<0.13.0"] # 构建时需要的后端包
+build-backend = "uv_build"               # uv 原生构建后端，无需额外依赖
+
+# ---- 项目元数据与运行时依赖----
 [project]
 name = "shiwarcode"
 version = "0.1.0"
@@ -7,11 +15,45 @@ authors = [
     { name = "ShiwarHoufu", email = "3053998186@qq.com" }
 ]
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "pydantic>=2.0",      # 数据校验与序列化
+    "python-dotenv>=1.0", # .env 文件解析
+]
 
+# 安装后可在 PATH 中执行的入口：`shiwar` / `shiwar-core` / `shiwar-tui`
+# 指向的 cli / core / tui 包在后续步骤创建
 [project.scripts]
-shiwarcode = "shiwarcode:main"
+shiwar = "shiwarcode.cli.main:main"
+shiwar-core = "shiwarcode.core.app:run"
+shiwar-tui = "shiwarcode.tui.__main__:main"
 
-[build-system]
-requires = ["uv_build>=0.12.17,<0.13.0"]
-build-backend = "uv_build"
+# ---- 开发期依赖，uv sync 默认安装 ----
+[dependency-groups]
+dev = [
+    "ruff>=0.4",            # linter + import 排序
+    "mypy>=1.10",           # 静态类型检查
+    "pytest>=8.0",          # 单元测试
+    "pytest-asyncio>=0.23", # 异步测试支持
+]
+
+# ---- Ruff：统一代码风格 ----
+[tool.ruff]
+src = ["src"]            # 分析路径，便于识别第一方代码
+line-length = 100        # 行长上限
+target-version = "py312" # 语法/规则按 Python 3.12
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"] # pycodestyle 错误、Pyflakes、isort、pyupgrade
+ignore = []
+
+# ---- Mypy：严格类型检查 ----
+[tool.mypy]
+python_version = "3.12"
+strict = true                 # 启用严格模式
+mypy_path = "src"             # 将 src 加入模块搜索路径
+explicit_package_bases = true # 明确包根，减少隐式命名空间误判
+
+# ---- Pytest：默认发现 tests/，异步用例自动管理 event loop ----
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
