@@ -20,8 +20,7 @@ dependencies = [
     "pydantic-settings>=2.16", # 配置管理（BaseSettings + TOML/env 源，自带 python-dotenv）
 ]
 
-# 安装后可在 PATH 中执行的入口：`shiwar` / `shiwar-core` / `shiwar-tui`
-# 指向的 cli / core / tui 包在后续步骤创建
+# 安装后可在 PATH 中执行的入口
 [project.scripts]
 shiwar = "shiwarcode.cli.main:main"
 shiwar-core = "shiwarcode.core.app:run"
