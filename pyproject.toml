@@ -16,6 +16,7 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "anthropic>=2.17.0",       # Anthropic SDK，流式调用 LLM（指向 DeepSeek 的 Anthropic 兼容端点）
     "pydantic>=2.0",           # 数据校验与序列化（协议模型）
     "pydantic-settings>=2.16", # 配置管理（BaseSettings + TOML/env 源，自带 python-dotenv）
 ]
@@ -34,6 +35,10 @@ dev = [
     "pytest>=8.0",          # 单元测试
     "pytest-asyncio>=0.23", # 异步测试支持
 ]
+
+[[tool.uv.index]]
+url = "https://pypi.org/simple"
+default = true
 
 # ---- Ruff：统一代码风格 ----
 [tool.ruff]
@@ -56,3 +61,6 @@ explicit_package_bases = true # 明确包根，减少隐式命名空间误判
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+markers = [
+    "integration: 需要真实 DeepSeek API key 的测试",
+]

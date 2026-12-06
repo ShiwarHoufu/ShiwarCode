@@ -3,7 +3,7 @@ import tomllib
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, ValidationError
+from pydantic import Field, SecretStr, ValidationError
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -26,6 +26,11 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     log_file: str = "~/.shiwar/logs/core.log"  # 留空则只输出 stderr
     log_format: Literal["text", "json"] = "text"
+
+    # ---- Agent 循环与 LLM ----
+    max_steps: int = Field(default=20, ge=1)  # 单次 run 最多循环多少步
+    llm_model: str = "deepseek-flash"  # DeepSeek 模型名，也可用 deepseek-v4-pro
+    deepseek_api_key: SecretStr | None = None  # 不设则无法调用 LLM，provider 构造时会报错
 
     # 声明配置来源优先级：构造参数 > 环境变量 > .env > TOML > 字段默认值
     @classmethod

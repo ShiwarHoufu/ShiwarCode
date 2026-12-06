@@ -27,6 +27,9 @@ def test_defaults() -> None:
     assert s.log_level == "INFO"
     assert s.log_file == "~/.shiwar/logs/core.log"
     assert s.log_format == "text"
+    assert s.max_steps == 20
+    assert s.llm_model == "deepseek-flash"
+    assert s.deepseek_api_key is None
 
 
 def test_toml_overrides_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -119,6 +122,33 @@ def test_invalid_log_format_raises(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_empty_log_file_is_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SHIWAR_LOG_FILE", "")
     assert Settings().log_file == ""
+
+
+def test_llm_settings_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_MAX_STEPS", "5")
+    monkeypatch.setenv("SHIWAR_LLM_MODEL", "deepseek-v4-pro")
+    monkeypatch.setenv("SHIWAR_DEEPSEEK_API_KEY", "sk-test")
+    s = Settings()
+    assert s.max_steps == 5
+    assert s.llm_model == "deepseek-v4-pro"
+    assert s.deepseek_api_key is not None
+    assert s.deepseek_api_key.get_secret_value() == "sk-test"
+    assert "sk-test" not in repr(s)  # 密钥不会随配置打印出来
+
+
+def test_llm_settings_from_toml(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    toml = 'max_steps = 5\nllm_model = "deepseek-v4-pro"\n'
+    use_toml(monkeypatch, tmp_path / "config.toml", toml)
+    s = Settings()
+    assert s.max_steps == 5
+    assert s.llm_model == "deepseek-v4-pro"
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "abc"])
+def test_invalid_max_steps_raises(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("SHIWAR_MAX_STEPS", value)
+    with pytest.raises(ValidationError):
+        Settings()
 
 
 def test_get_config_returns_settings() -> None:

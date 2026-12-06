@@ -12,6 +12,9 @@ venv/
 # Local secrets / overrides
 .env
 
+# Agent run artifacts
+runs/
+
 # Tool caches
 .ruff_cache/
 .mypy_cache/
