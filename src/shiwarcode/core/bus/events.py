@@ -1,6 +1,21 @@
-from typing import Annotated, Literal
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Discriminator
+from pydantic import BaseModel, Discriminator, Field
+
+# run 的状态：running 只在执行上下文里出现，run.finished 只会是 success / failed
+RunStatus = Literal["running", "success", "failed"]
+# run 失败的原因
+RunFailureReason = Literal[
+    "exceeded_max_steps", "cancelled", "llm_error", "unexpected_stop_reason"
+]
+# 工具调用失败的分类
+ToolErrorType = Literal["runtime_error", "timeout", "schema_error"]
+
+
+# 事件时间戳的默认值：当前 UTC 时间
+def _now() -> datetime:
+    return datetime.now(UTC)
 
 
 class CoreStartedEvent(BaseModel):
@@ -9,8 +24,102 @@ class CoreStartedEvent(BaseModel):
     version: str
 
 
+class RunStartedEvent(BaseModel):
+    type: Literal["run.started"] = "run.started"
+    run_id: str
+    goal: str
+    ts: datetime = Field(default_factory=_now)
+
+
+class RunFinishedEvent(BaseModel):
+    type: Literal["run.finished"] = "run.finished"
+    run_id: str
+    status: Literal["success", "failed"]
+    reason: RunFailureReason | None = None
+    steps: int
+    ts: datetime = Field(default_factory=_now)
+
+
+class StepStartedEvent(BaseModel):
+    type: Literal["step.started"] = "step.started"
+    run_id: str
+    step: int
+    ts: datetime = Field(default_factory=_now)
+
+
+class StepFinishedEvent(BaseModel):
+    type: Literal["step.finished"] = "step.finished"
+    run_id: str
+    step: int
+    ts: datetime = Field(default_factory=_now)
+
+
+class ToolCallStartedEvent(BaseModel):
+    type: Literal["tool.call_started"] = "tool.call_started"
+    run_id: str
+    tool_use_id: str
+    tool_name: str
+    params: dict[str, Any]
+    ts: datetime = Field(default_factory=_now)
+
+
+class ToolCallFinishedEvent(BaseModel):
+    type: Literal["tool.call_finished"] = "tool.call_finished"
+    run_id: str
+    tool_use_id: str
+    tool_name: str
+    elapsed_ms: int
+    ts: datetime = Field(default_factory=_now)
+
+
+class ToolCallFailedEvent(BaseModel):
+    type: Literal["tool.call_failed"] = "tool.call_failed"
+    run_id: str
+    tool_use_id: str
+    tool_name: str
+    error_type: ToolErrorType
+    error_message: str
+    elapsed_ms: int
+    ts: datetime = Field(default_factory=_now)
+
+
+class LlmModelSelectedEvent(BaseModel):
+    type: Literal["llm.model_selected"] = "llm.model_selected"
+    run_id: str
+    model: str
+    strategy: Literal["static"] = "static"  # S4 引入路由后会有别的取值
+    ts: datetime = Field(default_factory=_now)
+
+
+class LlmTokenEvent(BaseModel):
+    type: Literal["llm.token"] = "llm.token"
+    run_id: str
+    token: str
+    ts: datetime = Field(default_factory=_now)
+
+
+class LlmUsageEvent(BaseModel):
+    type: Literal["llm.usage"] = "llm.usage"
+    run_id: str
+    input_tokens: int
+    output_tokens: int
+    cache_read_input_tokens: int
+    cache_creation_input_tokens: int
+    ts: datetime = Field(default_factory=_now)
+
+
 # 根据 type 字段决定事件类型的判别联合
 Event = Annotated[
-    CoreStartedEvent,
+    CoreStartedEvent
+    | RunStartedEvent
+    | RunFinishedEvent
+    | StepStartedEvent
+    | StepFinishedEvent
+    | ToolCallStartedEvent
+    | ToolCallFinishedEvent
+    | ToolCallFailedEvent
+    | LlmModelSelectedEvent
+    | LlmTokenEvent
+    | LlmUsageEvent,
     Discriminator("type"),
 ]

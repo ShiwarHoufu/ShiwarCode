@@ -1,7 +1,25 @@
-import pytest
-from pydantic import TypeAdapter, ValidationError
+from datetime import UTC, datetime
+from typing import Any
 
-from shiwarcode.core.bus.events import CoreStartedEvent, Event
+import pytest
+from pydantic import BaseModel, TypeAdapter, ValidationError
+
+from shiwarcode.core.bus.events import (
+    CoreStartedEvent,
+    Event,
+    LlmModelSelectedEvent,
+    LlmTokenEvent,
+    LlmUsageEvent,
+    RunFinishedEvent,
+    RunStartedEvent,
+    StepFinishedEvent,
+    StepStartedEvent,
+    ToolCallFailedEvent,
+    ToolCallFinishedEvent,
+    ToolCallStartedEvent,
+)
+
+_EVENT_ADAPTER: TypeAdapter[Any] = TypeAdapter(Event)
 
 
 def test_core_started_event_roundtrip() -> None:
@@ -33,3 +51,103 @@ def test_event_union_dispatches_by_type() -> None:
 def test_event_union_rejects_unknown_type() -> None:
     with pytest.raises(ValidationError):
         TypeAdapter(Event).validate_python({"type": "core.stopped"})
+
+
+def test_run_started_event_roundtrip() -> None:
+    evt = RunStartedEvent(run_id="r1", goal="总结 README")
+    evt2 = RunStartedEvent.model_validate_json(evt.model_dump_json())
+    assert evt2.type == "run.started"
+    assert evt2.run_id == "r1"
+    assert evt2.goal == "总结 README"
+    assert evt2.ts == evt.ts
+
+
+def test_ts_defaults_to_utc_now() -> None:
+    before = datetime.now(UTC)
+    evt = RunStartedEvent(run_id="r1", goal="g")
+    after = datetime.now(UTC)
+    assert evt.ts.tzinfo is not None
+    assert before <= evt.ts <= after
+
+
+def test_run_finished_event_defaults() -> None:
+    evt = RunFinishedEvent(run_id="r1", status="success", steps=3)
+    assert evt.type == "run.finished"
+    assert evt.reason is None
+
+
+def test_run_finished_event_with_reason_roundtrip() -> None:
+    evt = RunFinishedEvent(run_id="r1", status="failed", reason="llm_error", steps=2)
+    evt2 = RunFinishedEvent.model_validate_json(evt.model_dump_json())
+    assert evt2.status == "failed"
+    assert evt2.reason == "llm_error"
+    assert evt2.steps == 2
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("status", "running"), ("status", "done"), ("reason", "boom")],
+)
+def test_run_finished_event_rejects_invalid_values(field: str, value: str) -> None:
+    data: dict[str, Any] = {"run_id": "r1", "status": "failed", "steps": 1, field: value}
+    with pytest.raises(ValidationError):
+        RunFinishedEvent.model_validate(data)
+
+
+def test_tool_call_failed_event_rejects_invalid_error_type() -> None:
+    data = {
+        "run_id": "r1",
+        "tool_use_id": "t1",
+        "tool_name": "read_file",
+        "error_type": "boom",
+        "error_message": "x",
+        "elapsed_ms": 1,
+    }
+    with pytest.raises(ValidationError):
+        ToolCallFailedEvent.model_validate(data)
+
+
+_TOOL = {"run_id": "r1", "tool_use_id": "t1", "tool_name": "read_file"}
+_FAILED_TOOL = {**_TOOL, "error_type": "timeout", "error_message": "x", "elapsed_ms": 1}
+
+
+@pytest.mark.parametrize(
+    "payload,expected",
+    [
+        ({"type": "run.started", "run_id": "r1", "goal": "g"}, RunStartedEvent),
+        (
+            {"type": "run.finished", "run_id": "r1", "status": "success", "steps": 1},
+            RunFinishedEvent,
+        ),
+        ({"type": "step.started", "run_id": "r1", "step": 1}, StepStartedEvent),
+        ({"type": "step.finished", "run_id": "r1", "step": 1}, StepFinishedEvent),
+        (
+            {"type": "tool.call_started", **_TOOL, "params": {"path": "a.txt"}},
+            ToolCallStartedEvent,
+        ),
+        ({"type": "tool.call_finished", **_TOOL, "elapsed_ms": 3}, ToolCallFinishedEvent),
+        ({"type": "tool.call_failed", **_FAILED_TOOL}, ToolCallFailedEvent),
+        (
+            {"type": "llm.model_selected", "run_id": "r1", "model": "deepseek-flash"},
+            LlmModelSelectedEvent,
+        ),
+        ({"type": "llm.token", "run_id": "r1", "token": "hi"}, LlmTokenEvent),
+        (
+            {
+                "type": "llm.usage",
+                "run_id": "r1",
+                "input_tokens": 1,
+                "output_tokens": 2,
+                "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0,
+            },
+            LlmUsageEvent,
+        ),
+    ],
+)
+def test_event_union_dispatches_new_types(
+    payload: dict[str, Any], expected: type[BaseModel]
+) -> None:
+    evt = _EVENT_ADAPTER.validate_python(payload)
+    assert isinstance(evt, expected)
+    assert isinstance(_EVENT_ADAPTER.validate_json(_EVENT_ADAPTER.dump_json(evt)), expected)
