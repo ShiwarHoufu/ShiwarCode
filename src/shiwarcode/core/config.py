@@ -1,0 +1,50 @@
+import os
+import tomllib
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, ValidationError
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+    TomlConfigSettingsSource,
+)
+
+_DEFAULT_CONFIG_PATH = "~/.shiwar/config.toml"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="SHIWAR_",  # .env 里的键同样要带前缀
+        env_file=".env",
+        extra="forbid",  # TOML / .env 里的未知键直接报错
+    )
+
+    host: str = "127.0.0.1"
+    port: int = Field(default=7438, ge=1, le=65535)
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    log_file: str = "~/.shiwar/logs/core.log"  # 留空则只输出 stderr
+    log_format: Literal["text", "json"] = "text"
+
+    # 声明配置来源优先级：构造参数 > 环境变量 > .env > TOML > 字段默认值
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        config_path = Path(os.environ.get("SHIWAR_CONFIG") or _DEFAULT_CONFIG_PATH).expanduser()
+        toml_settings = TomlConfigSettingsSource(settings_cls, toml_file=config_path)
+        return init_settings, env_settings, dotenv_settings, toml_settings
+
+
+# 加载配置；TOML 解析失败或字段校验失败时以清晰信息退出进程
+def get_config() -> Settings:
+    try:
+        return Settings()
+    except (ValidationError, tomllib.TOMLDecodeError) as e:
+        raise SystemExit(f"Config error: {e}") from e

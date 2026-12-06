@@ -1,0 +1,139 @@
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from shiwarcode.core.config import Settings, get_config
+
+pytestmark = pytest.mark.usefixtures("isolated_env")
+
+
+# 写一个 TOML 配置文件，并把 SHIWAR_CONFIG 指过去
+def use_toml(monkeypatch: pytest.MonkeyPatch, path: Path, text: str) -> None:
+    path.write_text(text, encoding="utf-8")
+    monkeypatch.setenv("SHIWAR_CONFIG", str(path))
+
+
+# 写一个 .env 文件并返回路径
+def write_env(path: Path, text: str) -> Path:
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_defaults() -> None:
+    s = Settings()
+    assert s.host == "127.0.0.1"
+    assert s.port == 7438
+    assert s.log_level == "INFO"
+    assert s.log_file == "~/.shiwar/logs/core.log"
+    assert s.log_format == "text"
+
+
+def test_toml_overrides_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    use_toml(monkeypatch, tmp_path / "config.toml", 'host = "0.0.0.0"\nport = 8000\n')
+    s = Settings()
+    assert s.host == "0.0.0.0"
+    assert s.port == 8000
+    assert s.log_format == "text"  # TOML 里没写的仍用默认值
+
+
+def test_dotenv_overrides_toml(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    use_toml(monkeypatch, tmp_path / "config.toml", 'host = "0.0.0.0"\nport = 8000\n')
+    env = write_env(tmp_path / ".env", "SHIWAR_PORT=9000\n")
+    s = Settings(_env_file=env)
+    assert s.port == 9000
+    assert s.host == "0.0.0.0"  # TOML 里的其它值仍然生效
+
+
+def test_env_overrides_dotenv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    env = write_env(tmp_path / ".env", "SHIWAR_PORT=9000\n")
+    monkeypatch.setenv("SHIWAR_PORT", "9999")
+    assert Settings(_env_file=env).port == 9999
+
+
+def test_init_kwargs_override_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_PORT", "9999")
+    assert Settings(port=1234).port == 1234
+
+
+def test_missing_toml_is_ignored(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("SHIWAR_CONFIG", str(tmp_path / "nope.toml"))
+    assert Settings().port == 7438
+
+
+def test_empty_config_env_uses_default_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    config_dir = tmp_path / ".shiwar"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_text("port = 8000\n", encoding="utf-8")
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # 让 ~ 指向 tmp_path
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SHIWAR_CONFIG", "")
+    assert Settings().port == 8000
+
+
+def test_unknown_toml_key_raises(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    use_toml(monkeypatch, tmp_path / "config.toml", "unknown = 1\n")
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_unknown_dotenv_key_raises(tmp_path: Path) -> None:
+    env = write_env(tmp_path / ".env", "ANTHROPIC_API_KEY=sk-ant-x\n")
+    with pytest.raises(ValidationError):
+        Settings(_env_file=env)
+
+
+def test_unknown_env_var_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_UNKNOWN", "x")
+    monkeypatch.setenv("TOTALLY_UNRELATED", "y")
+    assert Settings().port == 7438
+
+
+def test_invalid_port_type_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_PORT", "abc")
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+@pytest.mark.parametrize("value", ["0", "70000"])
+def test_port_out_of_range_raises(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("SHIWAR_PORT", value)
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_invalid_log_level_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_LOG_LEVEL", "TRACE")
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_invalid_log_format_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_LOG_FORMAT", "xml")
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_empty_log_file_is_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_LOG_FILE", "")
+    assert Settings().log_file == ""
+
+
+def test_get_config_returns_settings() -> None:
+    assert get_config().port == 7438
+
+
+def test_get_config_exits_on_validation_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_PORT", "abc")
+    with pytest.raises(SystemExit) as excinfo:
+        get_config()
+    assert "Config error" in str(excinfo.value)
+
+
+def test_get_config_exits_on_bad_toml(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    use_toml(monkeypatch, tmp_path / "config.toml", "port = \n")
+    with pytest.raises(SystemExit) as excinfo:
+        get_config()
+    assert "Config error" in str(excinfo.value)

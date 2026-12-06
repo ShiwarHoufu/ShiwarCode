@@ -9,6 +9,9 @@ dist/
 .venv/
 venv/
 
+# Local secrets / overrides
+.env
+
 # Tool caches
 .ruff_cache/
 .mypy_cache/
