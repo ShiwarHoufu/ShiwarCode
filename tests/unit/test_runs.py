@@ -1,5 +1,7 @@
+import itertools
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,7 +14,13 @@ def test_run_id_format() -> None:
     assert _RUN_ID.match(runs.new_run_id())
 
 
-def test_run_ids_are_unique() -> None:
+# 同一秒内发起的多个 run 靠 uuid 后缀区分；用假的 uuid4 去掉随机性，测试结果才稳定
+def test_run_ids_are_unique_within_the_same_second(monkeypatch: pytest.MonkeyPatch) -> None:
+    counter = itertools.count()
+    tail = "0" * 26  # uuid 的 hex 共 32 位，后 26 位对后缀没影响
+    monkeypatch.setattr(
+        runs.uuid, "uuid4", lambda: SimpleNamespace(hex=f"{next(counter):06x}{tail}")
+    )
     assert len({runs.new_run_id() for _ in range(1000)}) == 1000
 
 
