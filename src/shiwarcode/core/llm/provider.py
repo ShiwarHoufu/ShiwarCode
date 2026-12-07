@@ -20,7 +20,10 @@ class DeepSeekProvider:
     def __init__(self, model: str, api_key: str | None = None, *, client: Any = None) -> None:
         if client is None:
             if not api_key:
-                raise RuntimeError("SHIWAR_DEEPSEEK_API_KEY is not set")
+                raise RuntimeError(
+                    "SHIWAR_DEEPSEEK_API_KEY is not set "
+                    "(apply for a key at https://platform.deepseek.com)"
+                )
             self._client: Any = anthropic.AsyncAnthropic(
                 api_key=api_key, base_url=_DEEPSEEK_BASE_URL
             )

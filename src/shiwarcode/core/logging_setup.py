@@ -54,3 +54,6 @@ def setup_logging(config: Settings) -> None:
         )
         file_handler.setFormatter(formatter)
         root.addHandler(file_handler)
+
+    # HTTP 客户端每次请求都会打一条 INFO 日志，对 CLI 来说只是噪音
+    logging.getLogger("httpx2").setLevel(logging.WARNING)
