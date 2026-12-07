@@ -1,0 +1,93 @@
+from typing import Any
+
+import anthropic
+
+from shiwarcode.core.bus.event_bus import EventBus
+from shiwarcode.core.bus.events import LlmModelSelectedEvent, LlmTokenEvent, LlmUsageEvent
+from shiwarcode.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
+
+_DEEPSEEK_BASE_URL = "https://api.deepseek.com/anthropic"
+_MAX_TOKENS = 8192  # DeepSeek 非思考模式的默认值
+_SYSTEM_PROMPT = (
+    "You are a helpful AI assistant. "
+    "Use the available tools to complete the user's goal. "
+    "When the goal is fully achieved, respond with a final answer and do not call any more tools."
+)
+
+
+class DeepSeekProvider:
+    # 初始化 DeepSeek 客户端；client 可在测试时注入以跳过 API key 检查
+    def __init__(self, model: str, api_key: str | None = None, *, client: Any = None) -> None:
+        if client is None:
+            if not api_key:
+                raise RuntimeError("SHIWAR_DEEPSEEK_API_KEY is not set")
+            self._client: Any = anthropic.AsyncAnthropic(
+                api_key=api_key, base_url=_DEEPSEEK_BASE_URL
+            )
+        else:
+            self._client = client
+        self._model = model
+
+    # 流式调用 DeepSeek，逐 token 发布事件并返回完整响应
+    async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tool_schemas: list[dict[str, Any]],
+        bus: EventBus,
+        run_id: str,
+    ) -> LlmResponse:
+        await bus.publish(LlmModelSelectedEvent(run_id=run_id, model=self._model))
+
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "max_tokens": _MAX_TOKENS,
+            "system": _SYSTEM_PROMPT,
+            "messages": messages,
+            # S1 不启用思考模式；S7 打开后 content 里的 thinking 块同样要原样回放
+            "thinking": {"type": "disabled"},
+        }
+        if tool_schemas:
+            kwargs["tools"] = tool_schemas
+
+        text_parts: list[str] = []
+        async with self._client.messages.stream(**kwargs) as stream:
+            async for text in stream.text_stream:
+                await bus.publish(LlmTokenEvent(run_id=run_id, token=text))
+                text_parts.append(text)
+            final = await stream.get_final_message()
+
+        usage = final.usage
+        cache_read: int = getattr(usage, "cache_read_input_tokens", 0) or 0
+        cache_create: int = getattr(usage, "cache_creation_input_tokens", 0) or 0
+        await bus.publish(
+            LlmUsageEvent(
+                run_id=run_id,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cache_read_input_tokens=cache_read,
+                cache_creation_input_tokens=cache_create,
+            )
+        )
+
+        content: list[dict[str, Any]] = [
+            block.model_dump(exclude_none=True) for block in final.content
+        ]
+        tool_calls = [
+            ToolCallBlock(id=block["id"], name=block["name"], input=dict(block["input"]))
+            for block in content
+            if block.get("type") == "tool_use"
+        ]
+
+        return LlmResponse(
+            # 流没正常结束时 stop_reason 可能是 None；不能当成 end_turn，交给 loop 判失败
+            stop_reason=final.stop_reason or "unknown",
+            content=content,
+            tool_calls=tool_calls,
+            text="".join(text_parts),
+            usage=UsageStats(
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cache_read_input_tokens=cache_read,
+                cache_creation_input_tokens=cache_create,
+            ),
+        )
