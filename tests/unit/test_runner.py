@@ -1,0 +1,178 @@
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import BaseModel
+
+from shiwarcode.core.bus.event_bus import EventBus
+from shiwarcode.core.config import Settings
+from shiwarcode.core.llm.types import LlmResponse, ToolCallBlock
+from shiwarcode.core.runner import AgentRunner
+
+pytestmark = pytest.mark.usefixtures("isolated_env")
+
+
+# 按顺序返回预设响应；exc 不为 None 时每次调用都抛它
+class _MockProvider:
+    def __init__(self, responses: list[LlmResponse], exc: BaseException | None = None) -> None:
+        self._responses = iter(responses)
+        self._exc = exc
+
+    async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tool_schemas: list[dict[str, Any]],
+        bus: EventBus,
+        run_id: str,
+    ) -> LlmResponse:
+        if self._exc is not None:
+            raise self._exc
+        return next(self._responses)
+
+
+# 一直阻塞到被取消为止
+class _BlockingProvider:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+
+    async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tool_schemas: list[dict[str, Any]],
+        bus: EventBus,
+        run_id: str,
+    ) -> LlmResponse:
+        self.started.set()
+        await asyncio.sleep(10)
+        return LlmResponse(stop_reason="end_turn")
+
+
+def _end_turn(text: str = "done") -> LlmResponse:
+    return LlmResponse(stop_reason="end_turn", text=text, content=[{"type": "text", "text": text}])
+
+
+def _read_file(path: str) -> LlmResponse:
+    return LlmResponse(
+        stop_reason="tool_use",
+        content=[{"type": "tool_use", "id": "t1", "name": "read_file", "input": {"path": path}}],
+        tool_calls=[ToolCallBlock(id="t1", name="read_file", input={"path": path})],
+    )
+
+
+# 读取 runs_dir 下唯一的一份 events.jsonl
+def _events_jsonl(runs_dir: Path) -> list[dict[str, Any]]:
+    files = list(runs_dir.rglob("events.jsonl"))
+    assert len(files) == 1, f"expected exactly one events.jsonl, got {files}"
+    return [
+        json.loads(line)
+        for line in files[0].read_text(encoding="utf-8").splitlines()
+        if line
+    ]
+
+
+def _types(events: list[dict[str, Any]]) -> list[str]:
+    return [e["type"] for e in events]
+
+
+async def test_successful_run_writes_events(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    runner = AgentRunner(Settings(), provider=_MockProvider([_end_turn()]), runs_dir=runs_dir)
+    run_path = await runner.run("test goal")
+
+    assert run_path.parent == runs_dir
+    assert (run_path / "events.jsonl").is_file()
+
+    events = _events_jsonl(runs_dir)
+    assert _types(events) == ["run.started", "step.started", "step.finished", "run.finished"]
+    assert events[0]["goal"] == "test goal"
+    assert events[-1]["status"] == "success"
+    assert events[-1]["reason"] is None
+    assert events[-1]["steps"] == 1
+    assert len({e["run_id"] for e in events}) == 1
+
+
+async def test_llm_error_still_finishes_the_run(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    provider = _MockProvider([], exc=RuntimeError("api down"))
+    await AgentRunner(Settings(), provider=provider, runs_dir=runs_dir).run("g")
+
+    events = _events_jsonl(runs_dir)
+    assert _types(events)[0] == "run.started"
+    assert _types(events)[-1] == "run.finished"
+    assert events[-1]["status"] == "failed"
+    assert events[-1]["reason"] == "llm_error"
+
+
+async def test_max_steps_comes_from_config(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    provider = _MockProvider([_read_file("a.txt")] * 5)
+    runner = AgentRunner(Settings(max_steps=2), provider=provider, runs_dir=runs_dir)
+    (tmp_path / "a.txt").write_text("x", encoding="utf-8")
+    await runner.run("g")
+
+    events = _events_jsonl(runs_dir)
+    assert events[-1]["status"] == "failed"
+    assert events[-1]["reason"] == "exceeded_max_steps"
+    assert events[-1]["steps"] == 2
+
+
+async def test_cancelled_run_finishes_and_re_raises(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    provider = _BlockingProvider()
+    runner = AgentRunner(Settings(), provider=provider, runs_dir=runs_dir)
+    task = asyncio.create_task(runner.run("g"))
+    await provider.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    events = _events_jsonl(runs_dir)
+    assert _types(events) == ["run.started", "step.started", "step.finished", "run.finished"]
+    assert events[-1]["status"] == "failed"
+    assert events[-1]["reason"] == "cancelled"
+
+
+async def test_tool_call_is_executed_and_recorded(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    (tmp_path / "a.txt").write_text("hello", encoding="utf-8")
+    provider = _MockProvider([_read_file("a.txt"), _end_turn("summary")])
+    await AgentRunner(Settings(), provider=provider, runs_dir=runs_dir).run("g")
+
+    events = _events_jsonl(runs_dir)
+    assert "tool.call_started" in _types(events)
+    assert "tool.call_finished" in _types(events)
+    started = next(e for e in events if e["type"] == "tool.call_started")
+    assert started["tool_name"] == "read_file"
+    assert started["params"] == {"path": "a.txt"}
+    assert events[-1]["status"] == "success"
+    assert events[-1]["steps"] == 2
+
+
+async def test_extra_handlers_receive_events(tmp_path: Path) -> None:
+    received: list[BaseModel] = []
+
+    async def handle(event: BaseModel) -> None:
+        received.append(event)
+
+    runner = AgentRunner(
+        Settings(),
+        provider=_MockProvider([_end_turn()]),
+        extra_handlers=[handle],
+        runs_dir=tmp_path / "runs",
+    )
+    await runner.run("g")
+    assert [type(e).__name__ for e in received] == [
+        "RunStartedEvent",
+        "StepStartedEvent",
+        "StepFinishedEvent",
+        "RunFinishedEvent",
+    ]
+
+
+async def test_missing_api_key_raises_before_the_run_starts(tmp_path: Path) -> None:
+    runner = AgentRunner(Settings(), runs_dir=tmp_path / "runs")
+    with pytest.raises(RuntimeError, match="SHIWAR_DEEPSEEK_API_KEY"):
+        await runner.run("g")
+    assert not (tmp_path / "runs").exists()

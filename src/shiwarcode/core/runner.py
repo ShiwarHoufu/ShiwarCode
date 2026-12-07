@@ -1,0 +1,86 @@
+import asyncio
+from pathlib import Path
+
+from shiwarcode.core.bus.event_bus import EventBus, EventHandler
+from shiwarcode.core.bus.events import RunFinishedEvent, RunStartedEvent
+from shiwarcode.core.bus.writer import EventWriter
+from shiwarcode.core.config import Settings
+from shiwarcode.core.context import ExecutionContext
+from shiwarcode.core.llm.base import LLMProvider
+from shiwarcode.core.llm.provider import DeepSeekProvider
+from shiwarcode.core.loop import AgentLoop
+from shiwarcode.core.runs import RUNS_DIR, ensure_run_dir, events_file, new_run_id
+from shiwarcode.core.tools.builtin.read_file import ReadFileTool
+from shiwarcode.core.tools.registry import ToolRegistry
+
+
+class AgentRunner:
+    # 组装所有运行时依赖，准备执行一次完整的 agent run
+    def __init__(
+        self,
+        config: Settings,
+        *,
+        provider: LLMProvider | None = None,
+        extra_handlers: list[EventHandler] | None = None,
+        runs_dir: Path | None = None,
+    ) -> None:
+        self._config = config
+        self._provider = provider
+        self._extra_handlers: list[EventHandler] = list(extra_handlers or [])
+        self._runs_dir = runs_dir or RUNS_DIR
+
+    # 用配置里的模型和 API key 构造 DeepSeek provider
+    def _build_provider(self) -> DeepSeekProvider:
+        key = self._config.deepseek_api_key
+        return DeepSeekProvider(
+            self._config.llm_model,
+            api_key=key.get_secret_value() if key else None,
+        )
+
+    # 执行一次完整的 agent run，返回 run 目录；run.finished 在任何路径下都会发布
+    async def run(self, goal: str) -> Path:
+        # 先构造 provider：缺 API key 时在产生任何副作用（建 run 目录）之前就失败
+        provider = self._provider or self._build_provider()
+
+        run_id = new_run_id()
+        run_path = ensure_run_dir(run_id, self._runs_dir)
+
+        bus = EventBus()
+        for handler in self._extra_handlers:
+            bus.subscribe(handler)
+
+        registry = ToolRegistry()
+        registry.register(ReadFileTool(Path.cwd()))
+        loop = AgentLoop(provider, registry, bus)
+
+        context = ExecutionContext(
+            run_id=run_id,
+            goal=goal,
+            max_steps=self._config.max_steps,
+        )
+
+        cancelled: asyncio.CancelledError | None = None
+        async with EventWriter(events_file(run_id, self._runs_dir)) as writer:
+            writer.subscribe(bus)
+            await bus.publish(RunStartedEvent(run_id=run_id, goal=goal))
+
+            try:
+                await loop.run(context)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+                if not context.is_done():
+                    context.mark_failed("cancelled")
+
+            await bus.publish(
+                RunFinishedEvent(
+                    run_id=run_id,
+                    # loop 退出时状态一定是终态，不会是 running
+                    status="success" if context.status == "success" else "failed",
+                    reason=context.reason,
+                    steps=context.step,
+                )
+            )
+
+        if cancelled is not None:  # 收尾（run.finished 落盘）之后再把取消抛出去
+            raise cancelled
+        return run_path
