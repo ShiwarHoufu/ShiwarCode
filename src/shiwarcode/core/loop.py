@@ -1,0 +1,74 @@
+import asyncio
+import logging
+
+from shiwarcode.core.bus.event_bus import EventBus
+from shiwarcode.core.bus.events import StepFinishedEvent, StepStartedEvent
+from shiwarcode.core.context import ExecutionContext
+from shiwarcode.core.llm.base import LLMProvider
+from shiwarcode.core.tools.invocation import invoke_tool
+from shiwarcode.core.tools.registry import ToolRegistry
+
+logger = logging.getLogger(__name__)
+
+
+class AgentLoop:
+    # 初始化循环所需的三个依赖：LLM provider、工具注册表、事件总线
+    def __init__(self, provider: LLMProvider, registry: ToolRegistry, bus: EventBus) -> None:
+        self._provider = provider
+        self._registry = registry
+        self._bus = bus
+
+    # 驱动 plan→act→observe 循环直到上下文终止；CancelledError 向上传播
+    async def run(self, context: ExecutionContext) -> None:
+        while not context.is_done():
+            context.step += 1
+            await self._bus.publish(
+                StepStartedEvent(run_id=context.run_id, step=context.step)
+            )
+            try:
+                await self._step(context)
+            finally:  # step.finished 与 step.started 永远成对
+                await self._bus.publish(
+                    StepFinishedEvent(run_id=context.run_id, step=context.step)
+                )
+
+    # 执行一步：调用 LLM、记录响应、执行工具、判断是否终止
+    async def _step(self, context: ExecutionContext) -> None:
+        # [plan] 调用 LLM；API 错误终止整个 run
+        try:
+            response = await self._provider.chat(
+                messages=context.messages,
+                tool_schemas=self._registry.tool_schemas(),
+                bus=self._bus,
+                run_id=context.run_id,
+            )
+        except asyncio.CancelledError:
+            context.mark_failed("cancelled")
+            raise
+        except Exception:
+            logger.exception("LLM call failed at step %d", context.step)
+            context.mark_failed("llm_error")
+            return
+
+        # [observe] 把 assistant 的完整 content 原样追加进上下文
+        context.add_assistant_message(response.content)
+
+        # [act] 依次执行工具；失败也变成 tool_result 喂回模型，循环继续
+        if response.stop_reason == "tool_use":
+            for tool_call in response.tool_calls:
+                result = await invoke_tool(
+                    self._registry, tool_call, self._bus, context.run_id
+                )
+                context.add_tool_result(tool_call.id, result.content, is_error=result.is_error)
+
+        # 终止判断：end_turn 优先于 max_steps
+        if response.stop_reason == "end_turn":
+            context.mark_success()
+        elif response.stop_reason != "tool_use":
+            # max_tokens / refusal / stop_sequence 等：工具调用可能被截断，不执行
+            logger.warning(
+                "unexpected stop_reason %r at step %d", response.stop_reason, context.step
+            )
+            context.mark_failed("unexpected_stop_reason")
+        elif context.step >= context.max_steps:
+            context.mark_failed("exceeded_max_steps")

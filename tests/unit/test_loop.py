@@ -1,0 +1,256 @@
+import asyncio
+from typing import Any
+
+import pytest
+from pydantic import BaseModel
+
+from shiwarcode.core.bus.event_bus import EventBus
+from shiwarcode.core.context import ExecutionContext
+from shiwarcode.core.llm.types import LlmResponse, ToolCallBlock
+from shiwarcode.core.loop import AgentLoop
+from shiwarcode.core.tools.base import BaseTool, ToolResult
+from shiwarcode.core.tools.registry import ToolRegistry
+
+
+# 按顺序返回预设响应；exc 不为 None 时每次调用都抛它
+class _MockProvider:
+    def __init__(self, responses: list[LlmResponse], exc: BaseException | None = None) -> None:
+        self._responses = iter(responses)
+        self._exc = exc
+        self.calls: list[dict[str, Any]] = []
+
+    async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tool_schemas: list[dict[str, Any]],
+        bus: EventBus,
+        run_id: str,
+    ) -> LlmResponse:
+        self.calls.append({"messages": list(messages), "tool_schemas": tool_schemas})
+        if self._exc is not None:
+            raise self._exc
+        return next(self._responses)
+
+
+# 一直阻塞到被取消为止
+class _BlockingProvider:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+
+    async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tool_schemas: list[dict[str, Any]],
+        bus: EventBus,
+        run_id: str,
+    ) -> LlmResponse:
+        self.started.set()
+        await asyncio.sleep(10)
+        return LlmResponse(stop_reason="end_turn")
+
+
+class _EchoTool(BaseTool):
+    name = "echo"
+    description = "Echoes msg"
+    input_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {"msg": {"type": "string"}},
+        "required": ["msg"],
+    }
+
+    async def invoke(self, params: dict[str, Any]) -> ToolResult:
+        return ToolResult(content=str(params["msg"]))
+
+
+class _FailTool(BaseTool):
+    name = "fail"
+    description = "Always raises"
+    input_schema: dict[str, Any] = {"type": "object", "properties": {}, "required": []}
+
+    async def invoke(self, params: dict[str, Any]) -> ToolResult:
+        raise RuntimeError("tool error")
+
+
+def _ctx(max_steps: int = 5) -> ExecutionContext:
+    return ExecutionContext(run_id="r1", goal="test goal", max_steps=max_steps)
+
+
+def _tc(name: str = "echo", params: dict[str, Any] | None = None, uid: str = "t1") -> ToolCallBlock:
+    return ToolCallBlock(id=uid, name=name, input=params or {"msg": "hi"})
+
+
+def _registry(*tools: BaseTool) -> ToolRegistry:
+    registry = ToolRegistry()
+    for tool in tools:
+        registry.register(tool)
+    return registry
+
+
+def _make_loop(
+    provider: Any, registry: ToolRegistry | None = None, bus: EventBus | None = None
+) -> tuple[AgentLoop, EventBus]:
+    b = bus or EventBus()
+    return AgentLoop(provider, registry or ToolRegistry(), b), b
+
+
+# 订阅 bus 并返回收到的事件列表
+def _events(bus: EventBus) -> list[BaseModel]:
+    received: list[BaseModel] = []
+
+    async def handle(event: BaseModel) -> None:
+        received.append(event)
+
+    bus.subscribe(handle)
+    return received
+
+
+def _names(events: list[BaseModel]) -> list[str]:
+    return [type(e).__name__ for e in events]
+
+
+def _tool_use(*tool_calls: ToolCallBlock) -> LlmResponse:
+    return LlmResponse(stop_reason="tool_use", tool_calls=list(tool_calls))
+
+
+def _end_turn(text: str = "done") -> LlmResponse:
+    return LlmResponse(stop_reason="end_turn", text=text, content=[{"type": "text", "text": text}])
+
+
+async def test_end_turn_marks_success() -> None:
+    loop, _ = _make_loop(_MockProvider([_end_turn()]))
+    ctx = _ctx()
+    await loop.run(ctx)
+    assert ctx.status == "success"
+    assert ctx.step == 1
+
+
+async def test_tool_use_then_end_turn_marks_success() -> None:
+    provider = _MockProvider([_tool_use(_tc()), _end_turn("summary")])
+    loop, _ = _make_loop(provider, _registry(_EchoTool()))
+    ctx = _ctx()
+    await loop.run(ctx)
+    assert ctx.status == "success"
+    assert ctx.step == 2
+    assert ctx.messages == [
+        {"role": "user", "content": "test goal"},
+        {"role": "assistant", "content": []},
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "hi"}],
+        },
+        {"role": "assistant", "content": [{"type": "text", "text": "summary"}]},
+    ]
+
+
+async def test_max_steps_marks_failed() -> None:
+    provider = _MockProvider([_tool_use(_tc())] * 10)
+    loop, _ = _make_loop(provider, _registry(_EchoTool()))
+    ctx = _ctx(max_steps=2)
+    await loop.run(ctx)
+    assert ctx.status == "failed"
+    assert ctx.reason == "exceeded_max_steps"
+    assert ctx.step == 2
+    assert len(provider.calls) == 2
+
+
+async def test_end_turn_wins_over_max_steps() -> None:
+    loop, _ = _make_loop(_MockProvider([_end_turn()]))
+    ctx = _ctx(max_steps=1)
+    await loop.run(ctx)
+    assert ctx.status == "success"
+
+
+async def test_llm_error_marks_failed_and_still_finishes_the_step() -> None:
+    loop, bus = _make_loop(_MockProvider([], exc=RuntimeError("api down")))
+    events = _events(bus)
+    ctx = _ctx()
+    await loop.run(ctx)
+    assert ctx.status == "failed"
+    assert ctx.reason == "llm_error"
+    assert _names(events) == ["StepStartedEvent", "StepFinishedEvent"]
+
+
+async def test_unknown_stop_reason_fails_without_running_tools() -> None:
+    # 模型被 max_tokens 截断：tool_calls 里可能有残缺的调用，不能执行
+    response = LlmResponse(stop_reason="max_tokens", tool_calls=[_tc()])
+    provider = _MockProvider([response])
+    loop, bus = _make_loop(provider, _registry(_EchoTool()))
+    events = _events(bus)
+    ctx = _ctx()
+    await loop.run(ctx)
+    assert ctx.status == "failed"
+    assert ctx.reason == "unexpected_stop_reason"
+    assert len(provider.calls) == 1
+    assert _names(events) == ["StepStartedEvent", "StepFinishedEvent"]
+
+
+async def test_tool_failure_does_not_stop_the_loop() -> None:
+    provider = _MockProvider([_tool_use(_tc("fail")), _end_turn()])
+    loop, bus = _make_loop(provider, _registry(_FailTool()))
+    events = _events(bus)
+    ctx = _ctx()
+    await loop.run(ctx)
+    assert ctx.status == "success"
+    assert ctx.step == 2
+    assert _names(events) == [
+        "StepStartedEvent",
+        "ToolCallStartedEvent",
+        "ToolCallFailedEvent",
+        "StepFinishedEvent",
+        "StepStartedEvent",
+        "StepFinishedEvent",
+    ]
+    tool_result = ctx.messages[2]["content"][0]
+    assert tool_result["is_error"] is True
+    assert tool_result["content"] == "tool error"
+
+
+async def test_cancellation_marks_cancelled_and_propagates() -> None:
+    provider = _BlockingProvider()
+    loop, bus = _make_loop(provider)
+    events = _events(bus)
+    ctx = _ctx()
+    task = asyncio.create_task(loop.run(ctx))
+    await provider.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert ctx.status == "failed"
+    assert ctx.reason == "cancelled"
+    assert _names(events) == ["StepStartedEvent", "StepFinishedEvent"]
+
+
+async def test_step_events_are_published_in_order() -> None:
+    provider = _MockProvider([_tool_use(_tc()), _end_turn()])
+    loop, bus = _make_loop(provider, _registry(_EchoTool()))
+    events = _events(bus)
+    await loop.run(_ctx())
+    assert [(type(e).__name__, e.step) for e in events if hasattr(e, "step")] == [
+        ("StepStartedEvent", 1),
+        ("StepFinishedEvent", 1),
+        ("StepStartedEvent", 2),
+        ("StepFinishedEvent", 2),
+    ]
+    assert _names(events)[1:3] == ["ToolCallStartedEvent", "ToolCallFinishedEvent"]
+
+
+async def test_assistant_content_is_appended_verbatim() -> None:
+    content = [
+        {"type": "text", "text": "looking"},
+        {"type": "tool_use", "id": "t1", "name": "echo", "input": {"msg": "hi"}},
+    ]
+    provider = _MockProvider([LlmResponse(stop_reason="end_turn", content=content)])
+    loop, _ = _make_loop(provider)
+    ctx = _ctx()
+    await loop.run(ctx)
+    assert ctx.messages[1] == {"role": "assistant", "content": content}
+
+
+async def test_provider_receives_messages_and_tool_schemas() -> None:
+    provider = _MockProvider([_end_turn()])
+    registry = _registry(_EchoTool())
+    loop, _ = _make_loop(provider, registry)
+    ctx = _ctx()
+    await loop.run(ctx)
+    assert provider.calls[0]["tool_schemas"] == registry.tool_schemas()
+    assert provider.calls[0]["messages"] == [{"role": "user", "content": "test goal"}]
