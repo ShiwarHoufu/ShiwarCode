@@ -1,0 +1,190 @@
+import asyncio
+from typing import Any
+
+import pytest
+from pydantic import BaseModel
+
+from shiwarcode.core.bus.event_bus import EventBus
+from shiwarcode.core.llm.types import ToolCallBlock
+from shiwarcode.core.tools.base import BaseTool, ToolResult
+from shiwarcode.core.tools.invocation import invoke_tool
+from shiwarcode.core.tools.registry import ToolRegistry
+
+_EMPTY_SCHEMA: dict[str, Any] = {"type": "object", "properties": {}, "required": []}
+
+
+class _EchoTool(BaseTool):
+    name = "echo"
+    description = "Echoes msg"
+    input_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {"msg": {"type": "string"}},
+        "required": ["msg"],
+    }
+
+    async def invoke(self, params: dict[str, Any]) -> ToolResult:
+        return ToolResult(content=str(params["msg"]))
+
+
+class _FailingTool(BaseTool):
+    name = "failing"
+    description = "Returns an error result"
+    input_schema = _EMPTY_SCHEMA
+
+    async def invoke(self, params: dict[str, Any]) -> ToolResult:
+        return ToolResult(content="bad path", is_error=True, error_type="schema_error")
+
+
+class _RaisingTool(BaseTool):
+    name = "raising"
+    description = "Raises"
+    input_schema = _EMPTY_SCHEMA
+
+    def __init__(self, exc: Exception) -> None:
+        self._exc = exc
+
+    async def invoke(self, params: dict[str, Any]) -> ToolResult:
+        raise self._exc
+
+
+class _MutatingTool(BaseTool):
+    name = "mutating"
+    description = "Mutates the params it receives"
+    input_schema = _EMPTY_SCHEMA
+
+    async def invoke(self, params: dict[str, Any]) -> ToolResult:
+        params["extra"] = 1
+        return ToolResult(content="ok")
+
+
+class _SlowTool(BaseTool):
+    name = "slow"
+    description = "Sleeps until cancelled"
+    input_schema = _EMPTY_SCHEMA
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.cancelled = False
+
+    async def invoke(self, params: dict[str, Any]) -> ToolResult:
+        self.started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        return ToolResult(content="never")
+
+
+def _tc(name: str, params: dict[str, Any] | None = None, uid: str = "t1") -> ToolCallBlock:
+    return ToolCallBlock(id=uid, name=name, input=params or {})
+
+
+# 订阅 bus 并返回收到的事件列表
+def _events(bus: EventBus) -> list[BaseModel]:
+    received: list[BaseModel] = []
+
+    async def handle(event: BaseModel) -> None:
+        received.append(event)
+
+    bus.subscribe(handle)
+    return received
+
+
+def _registry(*tools: BaseTool) -> ToolRegistry:
+    registry = ToolRegistry()
+    for tool in tools:
+        registry.register(tool)
+    return registry
+
+
+def _names(events: list[BaseModel]) -> list[str]:
+    return [type(e).__name__ for e in events]
+
+
+async def test_successful_call_publishes_started_then_finished() -> None:
+    bus = EventBus()
+    events = _events(bus)
+    result = await invoke_tool(_registry(_EchoTool()), _tc("echo", {"msg": "hi"}), bus, "r1")
+    assert result == ToolResult(content="hi")
+    assert _names(events) == ["ToolCallStartedEvent", "ToolCallFinishedEvent"]
+    assert events[0].params == {"msg": "hi"}
+    assert events[0].tool_use_id == "t1"
+    assert events[1].elapsed_ms >= 0
+
+
+async def test_unknown_tool_fails_with_runtime_error() -> None:
+    bus = EventBus()
+    events = _events(bus)
+    result = await invoke_tool(_registry(), _tc("nope"), bus, "r1")
+    assert result == ToolResult(
+        content="unknown tool: nope", is_error=True, error_type="runtime_error"
+    )
+    assert _names(events) == ["ToolCallStartedEvent", "ToolCallFailedEvent"]
+    assert events[1].error_type == "runtime_error"
+
+
+async def test_missing_required_parameter_fails_with_schema_error() -> None:
+    bus = EventBus()
+    events = _events(bus)
+    result = await invoke_tool(_registry(_EchoTool()), _tc("echo", {}), bus, "r1")
+    assert result.is_error
+    assert result.error_type == "schema_error"
+    assert result.content == "missing required parameters: msg"
+    assert events[1].error_type == "schema_error"
+
+
+async def test_tool_exception_fails_with_runtime_error() -> None:
+    bus = EventBus()
+    events = _events(bus)
+    registry = _registry(_RaisingTool(RuntimeError("tool error")))
+    result = await invoke_tool(registry, _tc("raising"), bus, "r1")
+    assert result == ToolResult(content="tool error", is_error=True, error_type="runtime_error")
+    assert events[1].error_message == "tool error"
+
+
+async def test_tool_exception_without_message_uses_the_type_name() -> None:
+    result = await invoke_tool(
+        _registry(_RaisingTool(RuntimeError())), _tc("raising"), EventBus(), "r1"
+    )
+    assert result.content == "RuntimeError"
+
+
+async def test_error_result_from_tool_becomes_a_failed_event() -> None:
+    bus = EventBus()
+    events = _events(bus)
+    result = await invoke_tool(_registry(_FailingTool()), _tc("failing"), bus, "r1")
+    assert result == ToolResult(content="bad path", is_error=True, error_type="schema_error")
+    assert _names(events) == ["ToolCallStartedEvent", "ToolCallFailedEvent"]
+    assert events[1].error_type == "schema_error"
+
+
+async def test_timeout_fails_and_cancels_the_tool() -> None:
+    bus = EventBus()
+    events = _events(bus)
+    tool = _SlowTool()
+    result = await invoke_tool(_registry(tool), _tc("slow"), bus, "r1", timeout=0.01)
+    assert result.is_error
+    assert result.error_type == "timeout"
+    assert result.content == "tool timed out after 0.01s"
+    assert tool.cancelled
+    assert _names(events) == ["ToolCallStartedEvent", "ToolCallFailedEvent"]
+
+
+async def test_cancellation_propagates() -> None:
+    bus = EventBus()
+    events = _events(bus)
+    tool = _SlowTool()
+    task = asyncio.create_task(invoke_tool(_registry(tool), _tc("slow"), bus, "r1"))
+    await tool.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert tool.cancelled
+    assert _names(events) == ["ToolCallStartedEvent"]  # 没有 failed / finished
+
+
+async def test_tool_receives_a_copy_of_the_params() -> None:
+    tool_call = _tc("mutating", {"msg": "hi"})
+    await invoke_tool(_registry(_MutatingTool()), tool_call, EventBus(), "r1")
+    assert tool_call.input == {"msg": "hi"}

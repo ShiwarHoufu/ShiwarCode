@@ -1,0 +1,23 @@
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Any
+
+from shiwarcode.core.bus.events import ToolErrorType
+
+
+# 工具执行的结果；失败时 is_error 为 True，error_type 说明失败类别
+@dataclass
+class ToolResult:
+    content: str
+    is_error: bool = False
+    error_type: ToolErrorType | None = None
+
+
+class BaseTool(ABC):
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+
+    # 执行工具调用，返回结果或错误
+    @abstractmethod
+    async def invoke(self, params: dict[str, Any]) -> ToolResult: ...
