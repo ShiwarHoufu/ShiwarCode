@@ -10,7 +10,7 @@ from shiwarcode.core.llm.base import LLMProvider
 from shiwarcode.core.llm.provider import DeepSeekProvider
 from shiwarcode.core.loop import AgentLoop
 from shiwarcode.core.runs import RUNS_DIR, ensure_run_dir, events_file, new_run_id
-from shiwarcode.core.tools.builtin.read_file import ReadFileTool
+from shiwarcode.core.tools.builtin import BashTool, ListDirTool, ReadFileTool, WriteFileTool
 from shiwarcode.core.tools.registry import ToolRegistry
 
 
@@ -39,6 +39,17 @@ class AgentRunner:
             api_key=key.get_secret_value() if key else None,
         )
 
+    # 构建工具注册表：四个执行工具都以当前工作目录为根
+    # 注册顺序固定：tool_schemas() 按注册顺序返回，前缀稳定，模型的缓存才稳定
+    def _build_registry(self) -> ToolRegistry:
+        root = Path.cwd()
+        registry = ToolRegistry()
+        registry.register(ReadFileTool(root))
+        registry.register(WriteFileTool(root))
+        registry.register(ListDirTool(root))
+        registry.register(BashTool(root))
+        return registry
+
     # 执行一次完整的 agent run，返回 run 目录；run.finished 在任何路径下都会发布
     async def run(self, goal: str, *, run_id: str | None = None) -> Path:
         # 先构造 provider：缺 API key 时在产生任何副作用（建 run 目录）之前就失败
@@ -51,8 +62,7 @@ class AgentRunner:
         for handler in self._extra_handlers:
             bus.subscribe(handler)
 
-        registry = ToolRegistry()
-        registry.register(ReadFileTool(Path.cwd()))
+        registry = self._build_registry()
         loop = AgentLoop(provider, registry, bus)
 
         context = ExecutionContext(
