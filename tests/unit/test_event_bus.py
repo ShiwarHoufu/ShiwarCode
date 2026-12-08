@@ -18,6 +18,15 @@ def _collector(sink: list[BaseModel]) -> EventHandler:
     return handle
 
 
+# 用绑定方法做订阅者（EventWriter.handle 就是这种）
+class _Recorder:
+    def __init__(self) -> None:
+        self.events: list[BaseModel] = []
+
+    async def handle(self, event: BaseModel) -> None:
+        self.events.append(event)
+
+
 async def test_publish_without_subscribers_is_noop() -> None:
     await EventBus().publish(_Ping(n=1))
 
@@ -65,3 +74,44 @@ async def test_failing_subscriber_does_not_break_the_others(
         await bus.publish(_Ping(n=1))
     assert len(received) == 1
     assert "boom" in caplog.text
+
+
+async def test_unsubscribe_removes_only_that_handler() -> None:
+    order: list[str] = []
+
+    async def first(event: BaseModel) -> None:
+        order.append("first")
+
+    async def second(event: BaseModel) -> None:
+        order.append("second")
+
+    bus = EventBus()
+    bus.subscribe(first)
+    bus.subscribe(second)
+    bus.unsubscribe(first)
+    await bus.publish(_Ping(n=1))
+    assert order == ["second"]
+
+
+async def test_unsubscribe_unknown_or_already_removed_handler_is_silent() -> None:
+    received: list[BaseModel] = []
+    bus = EventBus()
+    handler = _collector(received)
+
+    bus.unsubscribe(handler)  # 从没注册过：不抛
+    bus.subscribe(handler)
+    bus.unsubscribe(handler)
+    bus.unsubscribe(handler)  # 重复移除：不抛
+
+    await bus.publish(_Ping(n=1))
+    assert received == []
+
+
+async def test_unsubscribe_works_with_bound_methods() -> None:
+    # recorder.handle 每次取到的是新的绑定方法对象，移除要按相等而不是按同一对象来匹配
+    recorder = _Recorder()
+    bus = EventBus()
+    bus.subscribe(recorder.handle)
+    bus.unsubscribe(recorder.handle)
+    await bus.publish(_Ping(n=1))
+    assert recorder.events == []

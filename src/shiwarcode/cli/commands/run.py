@@ -16,11 +16,13 @@ from shiwarcode.core.bus.events import (
     ToolCallStartedEvent,
 )
 from shiwarcode.core.config import Settings
-from shiwarcode.core.runner import AgentRunner
+from shiwarcode.core.transport.socket_client import IpcError, SocketClient
+
+_TOPICS = ["run.*", "step.*", "tool.*", "llm.*"]  # 订阅哪些事件
 
 
 class StdoutPrinter:
-    # 订阅事件总线，把运行进度实时打印到终端
+    # 把收到的事件实时打印到终端
     def __init__(self) -> None:
         self._inline = False  # LLM token 正在行内输出时为 True
         self._run_start = 0.0
@@ -77,18 +79,60 @@ def _use_utf8_output() -> None:
             reconfigure(encoding="utf-8", errors="replace")
 
 
+# 异步核心
+async def _run_async(goal: str, config: Settings) -> int:
+    # 实例化客户端并建立 TCP 连接
+    client = SocketClient(config.host, config.port)
+    try:
+        await client.connect()
+    except OSError:
+        print(f"error: core not running ({config.host}:{config.port})", file=sys.stderr)
+        print("hint: run `shiwar-core` in another terminal first", file=sys.stderr)
+        return 1
+
+    printer = StdoutPrinter()
+    finished = asyncio.Event()
+
+    async def on_event(event: BaseModel) -> None:
+        await printer.handle(event)
+        if isinstance(event, RunFinishedEvent):
+            finished.set()
+
+    client.on_event(on_event)
+    loop_task = asyncio.create_task(client.run_event_loop())
+    finished_task = asyncio.create_task(finished.wait())
+    exit_code = 1
+    try:
+        await client.send_command("event.subscribe", {"type": "event.subscribe", "topics": _TOPICS})
+        await client.send_command("agent.run", {"type": "agent.run", "goal": goal})
+        # run.finished 和"连接断了"谁先来算谁：否则 core 挂掉后客户端会一直卡在这一行
+        done, _pending = await asyncio.wait(
+            {finished_task, loop_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if finished_task in done:
+            exit_code = 0 if printer.status == "success" else 1
+        else:
+            print("error: lost connection to core", file=sys.stderr)
+    except IpcError as e:
+        print(f"error: {e}", file=sys.stderr)
+    except TimeoutError:
+        print("error: core did not respond in time", file=sys.stderr)
+    except ConnectionError:
+        print("error: lost connection to core", file=sys.stderr)
+    finally:
+        # 两个 task 都要取消：出错或断线时 finished 永远不会置位，只取消 loop_task 会卡在 gather 上
+        loop_task.cancel()
+        finished_task.cancel()
+        await asyncio.gather(loop_task, finished_task, return_exceptions=True)
+        await client.close()
+    return exit_code
+
+
 # 执行 shiwar run --goal "..." 命令
 def cmd_run(goal: str, config: Settings) -> None:
     _use_utf8_output()
-    printer = StdoutPrinter()
-    runner = AgentRunner(config, extra_handlers=[printer.handle])
     try:
-        run_path = asyncio.run(runner.run(goal))
-    except RuntimeError as e:  # 例如缺 API key
-        print(f"error: {e}", file=sys.stderr)
-        sys.exit(1)
+        exit_code = asyncio.run(_run_async(goal, config))
     except KeyboardInterrupt:
-        sys.exit(130)
-    print(f"[run] events: {run_path / 'events.jsonl'}")
-    if printer.status != "success":
-        sys.exit(1)
+        sys.exit(130)  # 只断开客户端；core 里的 run 会继续跑完
+    sys.exit(exit_code)

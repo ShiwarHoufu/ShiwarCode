@@ -86,12 +86,24 @@ def test_run_finished_event_with_reason_roundtrip() -> None:
 
 @pytest.mark.parametrize(
     "field,value",
-    [("status", "running"), ("status", "done"), ("reason", "boom")],
+    [
+        ("status", "running"),
+        ("status", "done"),
+        ("reason", "boom"),
+        ("reason", "internal"),  # 只接受完整的 "internal_error"
+    ],
 )
 def test_run_finished_event_rejects_invalid_values(field: str, value: str) -> None:
     data: dict[str, Any] = {"run_id": "r1", "status": "failed", "steps": 1, field: value}
     with pytest.raises(ValidationError):
         RunFinishedEvent.model_validate(data)
+
+
+def test_run_finished_event_accepts_internal_error_reason() -> None:
+    evt = RunFinishedEvent(run_id="r1", status="failed", reason="internal_error", steps=0)
+    evt2 = RunFinishedEvent.model_validate_json(evt.model_dump_json())
+    assert evt2.reason == "internal_error"
+    assert evt2.steps == 0
 
 
 def test_tool_call_failed_event_rejects_invalid_error_type() -> None:

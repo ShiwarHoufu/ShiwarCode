@@ -25,7 +25,7 @@ async def start_ping_server(handler: Any) -> tuple[SocketServer, int]:
 async def test_ping_prints_pong(capsys: pytest.CaptureFixture[str]) -> None:
     seen: list[dict[str, Any]] = []
 
-    async def handler(params: dict[str, Any]) -> PongResult:
+    async def handler(params: dict[str, Any], writer: asyncio.StreamWriter) -> PongResult:
         seen.append(params)
         return PongResult(
             server_version="0.1.0",
@@ -45,7 +45,7 @@ async def test_ping_prints_pong(capsys: pytest.CaptureFixture[str]) -> None:
 
 
 async def test_ping_prints_error_response(capsys: pytest.CaptureFixture[str]) -> None:
-    async def handler(params: dict[str, Any]) -> None:
+    async def handler(params: dict[str, Any], writer: asyncio.StreamWriter) -> None:
         raise RuntimeError("boom")
 
     server, port = await start_ping_server(handler)

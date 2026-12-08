@@ -7,6 +7,7 @@ import pytest
 from pydantic import BaseModel
 
 from shiwarcode.core.bus.event_bus import EventBus
+from shiwarcode.core.bus.events import RunStartedEvent
 from shiwarcode.core.config import Settings
 from shiwarcode.core.llm.types import LlmResponse, ToolCallBlock
 from shiwarcode.core.runner import AgentRunner
@@ -176,3 +177,69 @@ async def test_missing_api_key_raises_before_the_run_starts(tmp_path: Path) -> N
     with pytest.raises(RuntimeError, match="SHIWAR_DEEPSEEK_API_KEY"):
         await runner.run("g")
     assert not (tmp_path / "runs").exists()
+
+
+async def test_injected_bus_receives_all_events(tmp_path: Path) -> None:
+    bus = EventBus()
+    received: list[BaseModel] = []
+
+    async def handle(event: BaseModel) -> None:
+        received.append(event)
+
+    bus.subscribe(handle)
+    runner = AgentRunner(
+        Settings(),
+        bus=bus,
+        provider=_MockProvider([_end_turn()]),
+        runs_dir=tmp_path / "runs",
+    )
+    await runner.run("g")
+
+    assert [type(e).__name__ for e in received] == [
+        "RunStartedEvent",
+        "StepStartedEvent",
+        "StepFinishedEvent",
+        "RunFinishedEvent",
+    ]
+    # events.jsonl 照常落盘
+    assert _types(_events_jsonl(tmp_path / "runs")) == [
+        "run.started",
+        "step.started",
+        "step.finished",
+        "run.finished",
+    ]
+
+
+async def test_explicit_run_id_is_used(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    runner = AgentRunner(Settings(), provider=_MockProvider([_end_turn()]), runs_dir=runs_dir)
+    run_path = await runner.run("g", run_id="20261207-101500-abc123")
+
+    assert run_path == runs_dir / "20261207-101500-abc123"
+    assert {e["run_id"] for e in _events_jsonl(runs_dir)} == {"20261207-101500-abc123"}
+
+
+async def test_run_leaves_the_injected_bus_as_it_found_it(tmp_path: Path) -> None:
+    bus = EventBus()
+    calls: list[str] = []
+
+    async def permanent(event: BaseModel) -> None:
+        calls.append("permanent")
+
+    async def temporary(event: BaseModel) -> None:
+        calls.append("temporary")
+
+    bus.subscribe(permanent)
+    runner = AgentRunner(
+        Settings(),
+        bus=bus,
+        provider=_MockProvider([_end_turn()]),
+        extra_handlers=[temporary],
+        runs_dir=tmp_path / "runs",
+    )
+    await runner.run("g")
+    assert "permanent" in calls and "temporary" in calls
+
+    calls.clear()
+    await bus.publish(RunStartedEvent(run_id="r2", goal="later"))
+    assert calls == ["permanent"]  # run 期间加的 writer 和 extra_handlers 都已摘掉

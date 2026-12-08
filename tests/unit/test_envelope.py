@@ -1,15 +1,21 @@
+import json
+
 import pytest
 from pydantic import ValidationError
 
 from shiwarcode.core.bus.envelope import (
+    CONFIG_ERROR,
     INTERNAL_ERROR,
     INVALID_PARAMS,
     INVALID_REQUEST,
     METHOD_NOT_FOUND,
     PARSE_ERROR,
+    RUN_IN_PROGRESS,
+    EventPushEnvelope,
     JsonRpcError,
     JsonRpcRequest,
     JsonRpcSuccess,
+    RpcError,
     make_error,
 )
 
@@ -72,3 +78,45 @@ def test_error_codes_match_jsonrpc_spec() -> None:
         -32602,
         -32603,
     )
+
+
+def test_event_push_envelope_roundtrip() -> None:
+    push = EventPushEnvelope(event={"type": "step.started", "run_id": "r1", "step": 1})
+    push2 = EventPushEnvelope.model_validate_json(push.model_dump_json())
+    assert push2.kind == "event"
+    assert push2.event == {"type": "step.started", "run_id": "r1", "step": 1}
+
+
+def test_event_push_envelope_has_no_jsonrpc_field() -> None:
+    # 客户端靠有没有 jsonrpc 字段区分 RPC 响应和事件推送
+    raw = json.loads(EventPushEnvelope(event={"type": "llm.token"}).model_dump_json())
+    assert "jsonrpc" not in raw
+
+
+def test_event_push_envelope_rejects_other_kind() -> None:
+    with pytest.raises(ValidationError):
+        EventPushEnvelope.model_validate({"kind": "command", "event": {}})
+
+
+def test_event_push_envelope_missing_event_raises() -> None:
+    with pytest.raises(ValidationError):
+        EventPushEnvelope.model_validate({"kind": "event"})
+
+
+def test_application_error_codes_are_in_reserved_range() -> None:
+    # JSON-RPC 把 -32000 ~ -32099 留给服务端自行定义
+    assert (RUN_IN_PROGRESS, CONFIG_ERROR) == (-32001, -32002)
+    assert all(-32099 <= code <= -32000 for code in (RUN_IN_PROGRESS, CONFIG_ERROR))
+
+
+def test_rpc_error_carries_code_and_message() -> None:
+    err = RpcError(RUN_IN_PROGRESS, "a run is already in progress")
+    assert err.code == RUN_IN_PROGRESS
+    assert err.message == "a run is already in progress"
+    assert str(err) == f"[{RUN_IN_PROGRESS}] a run is already in progress"
+
+
+def test_rpc_error_is_an_exception() -> None:
+    with pytest.raises(RpcError) as excinfo:
+        raise RpcError(CONFIG_ERROR, "SHIWAR_DEEPSEEK_API_KEY is not set")
+    assert excinfo.value.code == CONFIG_ERROR

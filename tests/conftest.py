@@ -5,10 +5,19 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
+from pydantic import SecretStr
+
+from shiwarcode.core.app import CoreApp
+from shiwarcode.core.bus.event_bus import EventBus
+from shiwarcode.core.config import Settings
+from shiwarcode.core.llm.base import LLMProvider
+from shiwarcode.core.llm.types import LlmResponse
 
 
 # 隔离真实环境：清掉 SHIWAR_* 变量、TOML 路径指向不存在的文件、切到临时目录（避开仓库里的 .env）
@@ -54,7 +63,10 @@ def spawn_daemon(port: int, tmp_path: Path) -> subprocess.Popen[bytes]:
 
 
 # 轮询直到 daemon 接受连接；单次尝试限时 0.5s，否则 Windows 上被拒绝的连接要等 ~2s
-async def wait_until_listening(host: str, port: int, proc: subprocess.Popen[bytes]) -> None:
+# proc 只在子进程 daemon 的场景传入：它提前退出时立刻失败，而不是干等到超时
+async def wait_until_listening(
+    host: str, port: int, proc: subprocess.Popen[bytes] | None = None
+) -> None:
     deadline = time.monotonic() + 15.0
     while True:
         try:
@@ -62,8 +74,10 @@ async def wait_until_listening(host: str, port: int, proc: subprocess.Popen[byte
                 asyncio.open_connection(host, port), timeout=0.5
             )
         except OSError:  # 连不上，或 0.5s 内没连上（TimeoutError 也是 OSError）
-            if proc.poll() is not None or time.monotonic() > deadline:
+            if proc is not None and proc.poll() is not None:
                 pytest.fail(f"daemon did not start (exit code {proc.poll()})")
+            if time.monotonic() > deadline:
+                pytest.fail(f"nothing is listening on {host}:{port}")
             await asyncio.sleep(0.05)
         else:
             writer.close()
@@ -100,3 +114,89 @@ async def daemon(free_port: int, tmp_path: Path) -> AsyncIterator[tuple[str, int
         yield "127.0.0.1", free_port
     finally:
         stop_daemon(proc)
+
+
+# ---- 进程内 CoreApp 与假 provider（都不联网、不需要 API key） ----
+
+
+# 轮询直到条件成立，最多等 5 秒
+async def wait_until(condition: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 5.0
+    while not condition():
+        if time.monotonic() > deadline:
+            pytest.fail("condition was not met within 5s")
+        await asyncio.sleep(0.01)
+
+
+# 按顺序返回预设响应；exc 不为 None 时每次调用都抛它
+class MockProvider:
+    def __init__(self, responses: list[LlmResponse], exc: BaseException | None = None) -> None:
+        self._responses = iter(responses)
+        self._exc = exc
+
+    async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tool_schemas: list[dict[str, Any]],
+        bus: EventBus,
+        run_id: str,
+    ) -> LlmResponse:
+        if self._exc is not None:
+            raise self._exc
+        return next(self._responses)
+
+
+# 一直阻塞到被取消为止
+class BlockingProvider:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+
+    async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tool_schemas: list[dict[str, Any]],
+        bus: EventBus,
+        run_id: str,
+    ) -> LlmResponse:
+        self.started.set()
+        await asyncio.sleep(10)
+        return LlmResponse(stop_reason="end_turn")
+
+
+# 一条"直接回答、不调工具"的响应
+def end_turn(text: str = "done") -> LlmResponse:
+    return LlmResponse(stop_reason="end_turn", text=text, content=[{"type": "text", "text": text}])
+
+
+# 进程内 CoreApp 的配置：固定 host/port、不写日志文件、带一个假的 API key（过前置校验）
+def core_app_config(port: int) -> Settings:
+    return Settings(
+        host="127.0.0.1",
+        port=port,
+        log_file="",
+        deepseek_api_key=SecretStr("test-key"),
+    )
+
+
+# 在当前事件循环里起一个真实的 CoreApp，就绪后 yield (app, host, port)，离开时 cancel 掉
+@asynccontextmanager
+async def running_core_app(
+    provider: LLMProvider | None,
+    *,
+    port: int,
+    config: Settings | None = None,
+) -> AsyncIterator[tuple[CoreApp, str, int]]:
+    app = CoreApp(config or core_app_config(port), provider)
+    task = asyncio.create_task(app.run())
+    try:
+        listening = asyncio.create_task(wait_until_listening("127.0.0.1", port))
+        done, _pending = await asyncio.wait({listening, task}, return_when=asyncio.FIRST_COMPLETED)
+        if task in done:  # app.run() 自己崩了（或提前退出）：把原因带出来，别干等到超时
+            await asyncio.gather(listening, return_exceptions=True)
+            exc = task.exception()
+            raise exc or RuntimeError("core app exited before it started listening")
+        await listening  # 正常是 None；一直连不上时在这里抛出 pytest.fail
+        yield app, "127.0.0.1", port
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

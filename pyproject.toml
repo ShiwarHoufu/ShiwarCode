@@ -19,6 +19,7 @@ dependencies = [
     "anthropic>=2.17.0",       # Anthropic SDK，流式调用 LLM（指向 DeepSeek 的 Anthropic 兼容端点）
     "pydantic>=2.0",           # 数据校验与序列化（协议模型）
     "pydantic-settings>=2.16", # 配置管理（BaseSettings + TOML/env 源，自带 python-dotenv）
+    "textual>=8.2.8",
 ]
 
 # 安装后可在 PATH 中执行的入口

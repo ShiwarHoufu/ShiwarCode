@@ -15,22 +15,31 @@ from shiwarcode.core.bus.envelope import (
     PARSE_ERROR,
     JsonRpcRequest,
     JsonRpcSuccess,
+    RpcError,
     make_error,
 )
 
 logger = logging.getLogger(__name__)
 
-type CommandHandler = Callable[[dict[str, Any]], Awaitable[Any]]
+# handler 除了 params 还拿到自己这条连接的 writer，方便它往回推消息
+type CommandHandler = Callable[[dict[str, Any], asyncio.StreamWriter], Awaitable[Any]]
 
 _MAX_LINE_BYTES = 1 * 1024 * 1024  # 单帧上限 1 MB
 
 
 class SocketServer:
-    def __init__(self, host: str, port: int) -> None:
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        on_disconnect: Callable[[asyncio.StreamWriter], None] | None = None,
+    ) -> None:
         self._host = host
         self._port = port
+        self._on_disconnect = on_disconnect
         self._handlers: dict[str, CommandHandler] = {}
         self._server: asyncio.AbstractServer | None = None
+        self._connections: set[asyncio.StreamWriter] = set()
 
     # 注册一个方法名对应的命令处理函数
     def register(self, method: str, handler: CommandHandler) -> None:
@@ -54,11 +63,15 @@ class SocketServer:
         host, port = sockets[0].getsockname()[:2]
         return f"{host}:{port}"
 
-    # 关闭服务器，最多等待 2 秒
+    # 关闭服务器：停止接受新连接，关掉已有的连接，最多等待 2 秒
     async def stop(self) -> None:
         if self._server is None:
             return
         self._server.close()
+        # 不关的话，wait_closed()（3.12 起）会一直等这些连接的 handler 结束；
+        # 客户端（比如 TUI）也收不到 EOF，不知道 core 已经停了
+        for writer in list(self._connections):
+            writer.close()
         try:
             await asyncio.wait_for(self._server.wait_closed(), timeout=2.0)
         except TimeoutError:
@@ -72,17 +85,21 @@ class SocketServer:
     ) -> None:
         peer = writer.get_extra_info("peername", "<unknown>")
         logger.debug("client connected: %s", peer)
+        self._connections.add(writer)
         try:
             await self._read_loop(reader, writer)
         except ConnectionError as e:
             logger.debug("client %s dropped the connection: %s", peer, e)
         finally:
+            self._connections.discard(writer)
             writer.close()
             try:
                 await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
             except (TimeoutError, ConnectionError):
                 pass
             logger.debug("client disconnected: %s", peer)
+            if self._on_disconnect is not None:
+                self._on_disconnect(writer)
 
     # 持续读取换行分隔的 JSON 行并逐行分发处理
     async def _read_loop(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -122,7 +139,10 @@ class SocketServer:
             return
 
         try:
-            result = await handler(req.params)
+            result = await handler(req.params, writer)
+        except RpcError as e:
+            await self._send(writer, make_error(req.id, e.code, e.message))
+            return
         except ValidationError as e:
             await self._send(writer, make_error(req.id, INVALID_PARAMS, "Invalid params", str(e)))
             return

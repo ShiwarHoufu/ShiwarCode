@@ -20,11 +20,13 @@ class AgentRunner:
         self,
         config: Settings,
         *,
+        bus: EventBus | None = None,
         provider: LLMProvider | None = None,
         extra_handlers: list[EventHandler] | None = None,
         runs_dir: Path | None = None,
     ) -> None:
         self._config = config
+        self._bus = bus
         self._provider = provider
         self._extra_handlers: list[EventHandler] = list(extra_handlers or [])
         self._runs_dir = runs_dir or RUNS_DIR
@@ -38,14 +40,14 @@ class AgentRunner:
         )
 
     # 执行一次完整的 agent run，返回 run 目录；run.finished 在任何路径下都会发布
-    async def run(self, goal: str) -> Path:
+    async def run(self, goal: str, *, run_id: str | None = None) -> Path:
         # 先构造 provider：缺 API key 时在产生任何副作用（建 run 目录）之前就失败
         provider = self._provider or self._build_provider()
 
-        run_id = new_run_id()
+        run_id = run_id or new_run_id()
         run_path = ensure_run_dir(run_id, self._runs_dir)
 
-        bus = EventBus()
+        bus = self._bus if self._bus is not None else EventBus()
         for handler in self._extra_handlers:
             bus.subscribe(handler)
 
@@ -60,26 +62,33 @@ class AgentRunner:
         )
 
         cancelled: asyncio.CancelledError | None = None
-        async with EventWriter(events_file(run_id, self._runs_dir)) as writer:
-            writer.subscribe(bus)
-            await bus.publish(RunStartedEvent(run_id=run_id, goal=goal))
+        added: list[EventHandler] = []  # 本次 run 往总线上加的 handler，结束时都要摘掉
+        try:
+            async with EventWriter(events_file(run_id, self._runs_dir)) as writer:
+                writer.subscribe(bus)
+                added.append(writer.handle)
+                await bus.publish(RunStartedEvent(run_id=run_id, goal=goal))
 
-            try:
-                await loop.run(context)
-            except asyncio.CancelledError as exc:
-                cancelled = exc
-                if not context.is_done():
-                    context.mark_failed("cancelled")
+                try:
+                    await loop.run(context)
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+                    if not context.is_done():
+                        context.mark_failed("cancelled")
 
-            await bus.publish(
-                RunFinishedEvent(
-                    run_id=run_id,
-                    # loop 退出时状态一定是终态，不会是 running
-                    status="success" if context.status == "success" else "failed",
-                    reason=context.reason,
-                    steps=context.step,
+                await bus.publish(
+                    RunFinishedEvent(
+                        run_id=run_id,
+                        # loop 退出时状态一定是终态，不会是 running
+                        status="success" if context.status == "success" else "failed",
+                        reason=context.reason,
+                        steps=context.step,
+                    )
                 )
-            )
+        finally:
+            # 总线可能是守护进程里那条全局的：只加不减的话，run 越多、每次 publish 要遍历的越多
+            for handler in (*self._extra_handlers, *added):
+                bus.unsubscribe(handler)
 
         if cancelled is not None:  # 收尾（run.finished 落盘）之后再把取消抛出去
             raise cancelled

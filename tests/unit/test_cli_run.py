@@ -1,9 +1,6 @@
 import sys
-from pathlib import Path
-from typing import Any
 
 import pytest
-from pydantic import BaseModel
 
 from shiwarcode.cli import main as main_module
 from shiwarcode.cli.commands import run as run_module
@@ -24,35 +21,6 @@ from shiwarcode.core.config import Settings
 pytestmark = pytest.mark.usefixtures("isolated_env")
 
 _TOOL = {"run_id": "r1", "tool_use_id": "t1", "tool_name": "read_file"}
-
-
-# 假的 AgentRunner：不联网，把 run.started / run.finished 交给外部 handler
-class _FakeRunner:
-    status = "success"
-    reason: str | None = None
-    interrupt = False
-
-    def __init__(
-        self,
-        config: Settings,
-        *,
-        extra_handlers: list[Any] | None = None,
-        runs_dir: Path | None = None,
-    ) -> None:
-        self._handlers = extra_handlers or []
-
-    async def run(self, goal: str) -> Path:
-        if self.interrupt:
-            raise KeyboardInterrupt
-        await self._emit(RunStartedEvent(run_id="r1", goal=goal))
-        await self._emit(
-            RunFinishedEvent(run_id="r1", status=self.status, reason=self.reason, steps=1)
-        )
-        return Path("runs") / "r1"
-
-    async def _emit(self, event: BaseModel) -> None:
-        for handler in self._handlers:
-            await handler(event)
 
 
 async def test_printer_prints_progress(capsys: pytest.CaptureFixture[str]) -> None:
@@ -100,38 +68,32 @@ async def test_printer_reports_failures(capsys: pytest.CaptureFixture[str]) -> N
     assert printer.status == "failed"
 
 
-def test_cmd_run_prints_events_path(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+# cmd_run 只是把 _run_async 的结果变成退出码；真正的客户端逻辑在集成测试里对着 core 测
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_cmd_run_exits_with_the_code_from_run_async(
+    monkeypatch: pytest.MonkeyPatch, exit_code: int
 ) -> None:
-    monkeypatch.setattr(run_module, "AgentRunner", _FakeRunner)
-    cmd_run("test goal", Settings())
-    out = capsys.readouterr().out
-    assert "[run] r1" in out
-    assert out.strip().endswith("events.jsonl")
+    seen: list[str] = []
 
+    async def fake_run_async(goal: str, config: Settings) -> int:
+        seen.append(goal)
+        return exit_code
 
-def test_cmd_run_exits_1_when_the_run_failed(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_FakeRunner, "status", "failed")
-    monkeypatch.setattr(_FakeRunner, "reason", "llm_error")
-    monkeypatch.setattr(run_module, "AgentRunner", _FakeRunner)
+    monkeypatch.setattr(run_module, "_run_async", fake_run_async)
     with pytest.raises(SystemExit) as excinfo:
-        cmd_run("g", Settings())
-    assert excinfo.value.code == 1
+        cmd_run("test goal", Settings())
+    assert excinfo.value.code == exit_code
+    assert seen == ["test goal"]
 
 
 def test_cmd_run_exits_130_on_keyboard_interrupt(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_FakeRunner, "interrupt", True)
-    monkeypatch.setattr(run_module, "AgentRunner", _FakeRunner)
+    async def fake_run_async(goal: str, config: Settings) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(run_module, "_run_async", fake_run_async)
     with pytest.raises(SystemExit) as excinfo:
         cmd_run("g", Settings())
     assert excinfo.value.code == 130
-
-
-def test_cmd_run_reports_missing_api_key(capsys: pytest.CaptureFixture[str]) -> None:
-    with pytest.raises(SystemExit) as excinfo:
-        cmd_run("g", Settings())
-    assert excinfo.value.code == 1
-    assert "SHIWAR_DEEPSEEK_API_KEY" in capsys.readouterr().err
 
 
 def test_main_dispatches_run_to_cmd_run(monkeypatch: pytest.MonkeyPatch) -> None:

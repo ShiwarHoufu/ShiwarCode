@@ -7,7 +7,11 @@ from pydantic import BaseModel, Discriminator, Field
 RunStatus = Literal["running", "success", "failed"]
 # run 失败的原因
 RunFailureReason = Literal[
-    "exceeded_max_steps", "cancelled", "llm_error", "unexpected_stop_reason"
+    "exceeded_max_steps",
+    "cancelled",
+    "llm_error",
+    "unexpected_stop_reason",
+    "internal_error",  # run 还没开始就崩了（守护进程兜底发的 run.finished）
 ]
 # 工具调用失败的分类
 ToolErrorType = Literal["runtime_error", "timeout", "schema_error"]

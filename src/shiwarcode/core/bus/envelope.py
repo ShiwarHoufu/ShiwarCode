@@ -10,6 +10,11 @@ class JsonRpcRequest(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
 
 
+class EventPushEnvelope(BaseModel):
+    kind: Literal["event"] = "event"
+    event: dict[str, Any]  # 事件模型 model_dump(mode="json") 的结果
+
+
 class JsonRpcSuccess(BaseModel):
     jsonrpc: Literal["2.0"] = "2.0"
     id: str
@@ -33,6 +38,18 @@ INVALID_REQUEST = -32600  # 请求格式错误
 METHOD_NOT_FOUND = -32601  # 方法不存在
 INVALID_PARAMS = -32602  # 参数错误
 INTERNAL_ERROR = -32603  # 服务器内部错误
+
+# 应用层错误码：JSON-RPC 把 -32000 ~ -32099 留给服务端自行定义
+RUN_IN_PROGRESS = -32001  # 已有一个 run 在执行
+CONFIG_ERROR = -32002  # 配置缺失或非法（例如没设 API key）
+
+
+# handler 主动抛出的应用层错误；SocketServer 捕获后原样转成 JSON-RPC 错误响应
+class RpcError(Exception):
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(f"[{code}] {message}")
+        self.code = code
+        self.message = message
 
 
 # 构造一个 JSON-RPC 错误响应对象

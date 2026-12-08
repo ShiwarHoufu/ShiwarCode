@@ -13,6 +13,8 @@ from shiwarcode.core.bus.envelope import (
     INVALID_REQUEST,
     METHOD_NOT_FOUND,
     PARSE_ERROR,
+    RUN_IN_PROGRESS,
+    RpcError,
 )
 from shiwarcode.core.transport.socket_server import CommandHandler, SocketServer
 
@@ -22,7 +24,7 @@ _PING_REQ = (
 
 
 # 校验参数并返回固定 PongResult 的 ping handler
-async def ping_handler(params: dict[str, Any]) -> PongResult:
+async def ping_handler(params: dict[str, Any], writer: asyncio.StreamWriter) -> PongResult:
     PingCommand.model_validate(params)
     return PongResult(
         server_version="0.1.0",
@@ -71,6 +73,17 @@ class _ResetWriter:
         return default
 
 
+# 记录 on_disconnect 收到的 writer，并提供等待回调触发的 event
+class _DisconnectRecorder:
+    def __init__(self) -> None:
+        self.writers: list[asyncio.StreamWriter] = []
+        self.called = asyncio.Event()
+
+    def __call__(self, writer: asyncio.StreamWriter) -> None:
+        self.writers.append(writer)
+        self.called.set()
+
+
 # 每个用例一个 SocketServer，用完自动关闭
 @pytest.fixture
 async def server() -> AsyncIterator[SocketServer]:
@@ -100,7 +113,7 @@ async def test_multiple_requests_on_one_connection(server: SocketServer) -> None
 async def test_handler_receives_params(server: SocketServer) -> None:
     seen: list[dict[str, Any]] = []
 
-    async def handler(params: dict[str, Any]) -> dict[str, Any]:
+    async def handler(params: dict[str, Any], writer: asyncio.StreamWriter) -> dict[str, Any]:
         seen.append(params)
         return {"ok": True}
 
@@ -146,7 +159,7 @@ async def test_unknown_method_returns_method_not_found(server: SocketServer) -> 
 
 
 async def test_handler_validation_error_returns_invalid_params(server: SocketServer) -> None:
-    async def handler(params: dict[str, Any]) -> None:
+    async def handler(params: dict[str, Any], writer: asyncio.StreamWriter) -> None:
         PingCommand.model_validate(params)  # 缺 client → ValidationError
 
     port = await start(server, {"core.ping": handler})
@@ -158,7 +171,7 @@ async def test_handler_validation_error_returns_invalid_params(server: SocketSer
 
 
 async def test_handler_exception_returns_internal_error(server: SocketServer) -> None:
-    async def handler(params: dict[str, Any]) -> None:
+    async def handler(params: dict[str, Any], writer: asyncio.StreamWriter) -> None:
         raise RuntimeError("secret detail")
 
     port = await start(server, {"boom": handler})
@@ -166,6 +179,50 @@ async def test_handler_exception_returns_internal_error(server: SocketServer) ->
     assert resp["error"]["code"] == INTERNAL_ERROR
     assert resp["error"]["message"] == "Internal error"
     assert "secret detail" not in json.dumps(resp)  # 异常细节不泄漏给客户端
+
+
+async def test_handler_receives_its_own_writer(server: SocketServer) -> None:
+    seen: list[asyncio.StreamWriter] = []
+
+    async def handler(params: dict[str, Any], writer: asyncio.StreamWriter) -> dict[str, Any]:
+        seen.append(writer)
+        return {"ok": True}
+
+    port = await start(server, {"echo": handler})
+    clients = [await asyncio.open_connection("127.0.0.1", port) for _ in range(2)]
+    try:
+        for _reader, client in clients:
+            client.write(b'{"jsonrpc": "2.0", "id": "1", "method": "echo", "params": {}}\n')
+            await client.drain()
+        for reader, _client in clients:
+            await asyncio.wait_for(reader.readline(), timeout=5.0)
+
+        # 每条连接的 handler 拿到的是服务端那一侧的 writer，且互不相同
+        assert len(seen) == 2
+        assert seen[0] is not seen[1]
+        assert all(server_side is not client for server_side, (_r, client) in zip(seen, clients))
+        # 服务端 writer 的对端端口 = 对应客户端的本地端口（不依赖两条连接的先后顺序）
+        assert {w.get_extra_info("peername")[1] for w in seen} == {
+            c.get_extra_info("sockname")[1] for _r, c in clients
+        }
+    finally:
+        for _reader, client in clients:
+            client.close()
+            await client.wait_closed()
+
+
+async def test_rpc_error_is_returned_with_its_own_code(server: SocketServer) -> None:
+    async def handler(params: dict[str, Any], writer: asyncio.StreamWriter) -> None:
+        raise RpcError(RUN_IN_PROGRESS, "a run is already in progress")
+
+    port = await start(server, {"agent.run": handler})
+    [resp] = await exchange(
+        port, b'{"jsonrpc": "2.0", "id": "9", "method": "agent.run", "params": {}}'
+    )
+    assert resp["id"] == "9"
+    assert resp["error"]["code"] == RUN_IN_PROGRESS
+    assert resp["error"]["message"] == "a run is already in progress"
+    assert "result" not in resp
 
 
 async def test_oversized_line_returns_error_and_closes(server: SocketServer) -> None:
@@ -190,6 +247,46 @@ async def test_client_reset_is_swallowed(server: SocketServer) -> None:
     await server._handle_connection(reader, _ResetWriter())  # type: ignore[arg-type] 不应抛异常
 
 
+async def test_on_disconnect_is_called_once_per_connection() -> None:
+    recorder = _DisconnectRecorder()
+    srv = SocketServer("127.0.0.1", 0, on_disconnect=recorder)
+    try:
+        port = await start(srv, {"core.ping": ping_handler})
+
+        await exchange(port, _PING_REQ)
+        await asyncio.wait_for(recorder.called.wait(), timeout=5.0)
+        assert len(recorder.writers) == 1
+
+        recorder.called.clear()
+        await exchange(port, _PING_REQ)
+        await asyncio.wait_for(recorder.called.wait(), timeout=5.0)
+        assert len(recorder.writers) == 2
+        assert recorder.writers[0] is not recorder.writers[1]
+    finally:
+        await srv.stop()
+
+
+async def test_on_disconnect_is_called_when_oversized_line_closes_connection() -> None:
+    recorder = _DisconnectRecorder()
+    srv = SocketServer("127.0.0.1", 0, on_disconnect=recorder)
+    try:
+        port = await start(srv, {"core.ping": ping_handler})
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(b" " * (1024 * 1024 + 1) + b"\n")
+            await writer.drain()
+            resp = json.loads(await asyncio.wait_for(reader.readline(), timeout=5.0))
+            assert resp["error"]["message"] == "Request too large"
+            assert await asyncio.wait_for(reader.readline(), timeout=5.0) == b""  # 服务端已关闭连接
+            await asyncio.wait_for(recorder.called.wait(), timeout=5.0)
+            assert len(recorder.writers) == 1
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        await srv.stop()
+
+
 async def test_start_exits_when_port_in_use(server: SocketServer) -> None:
     port = await start(server, {})
     other = SocketServer("127.0.0.1", port)
@@ -202,3 +299,19 @@ async def test_stop_closes_listening_socket(server: SocketServer) -> None:
     await server.stop()
     with pytest.raises(OSError):
         await asyncio.open_connection("127.0.0.1", port)
+
+
+async def test_stop_closes_idle_connections(server: SocketServer) -> None:
+    port = await start(server, {"core.ping": ping_handler})
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(_PING_REQ + b"\n")
+        await writer.drain()
+        assert json.loads(await asyncio.wait_for(reader.readline(), timeout=5.0))["id"] == "1"
+
+        # 连接还开着（没有新请求）：stop() 之后客户端应该马上读到 EOF，而不是一直挂着
+        await asyncio.wait_for(server.stop(), timeout=1.0)
+        assert await asyncio.wait_for(reader.readline(), timeout=1.0) == b""
+    finally:
+        writer.close()
+        await writer.wait_closed()
