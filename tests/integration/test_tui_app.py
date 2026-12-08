@@ -1,20 +1,26 @@
 import asyncio
 from pathlib import Path
+from typing import Any
 
 import pytest
-from textual.widgets import Label, RichLog
+from textual.containers import VerticalScroll
+from textual.widgets import Label, Static
 
+from shiwarcode.core.bus.event_bus import EventBus
+from shiwarcode.core.bus.events import LlmTokenEvent
+from shiwarcode.core.llm.types import LlmResponse
+from shiwarcode.core.llm.types import ToolCallBlock as ToolCall
 from shiwarcode.core.transport.socket_client import SocketClient
-from shiwarcode.tui.app import ShiwarTuiApp
+from shiwarcode.tui.app import LLMStreamBlock, ShiwarTuiApp, ToolCallBlock
 from tests.conftest import MockProvider, end_turn, running_core_app, wait_until
 
 pytestmark = pytest.mark.usefixtures("isolated_env")
 
 
-# TUI 日志里已经写出的所有文本
+# TUI 日志视图里已经挂载的所有文本
 def _log_text(app: ShiwarTuiApp) -> str:
-    log = app.query_one("#log", RichLog)
-    return "\n".join(strip.text.rstrip() for strip in log.lines)
+    view = app.query_one("#log-view", VerticalScroll)
+    return "\n".join(str(child.content) for child in view.children if isinstance(child, Static))
 
 
 # 状态栏当前的文字
@@ -57,6 +63,71 @@ async def test_tui_shows_live_events(free_port: int) -> None:
     assert "  step 1  planning..." in text
     assert "  step 1  done" in text
     assert "■ run  success  1 steps" in text
+
+
+# 逐个发布 llm.token 事件后收尾的假 provider
+class _StreamingProvider:
+    def __init__(self, tokens: list[str]) -> None:
+        self._tokens = tokens
+
+    async def chat(self, messages: Any, tool_schemas: Any, bus: EventBus, run_id: str) -> Any:
+        for token in self._tokens:
+            await bus.publish(LlmTokenEvent(run_id=run_id, token=token))
+        return end_turn("".join(self._tokens))
+
+
+# 流式 token 经过 socket 到 TUI，累积在同一个 LLMStreamBlock 里
+async def test_tui_streams_tokens_into_one_block(free_port: int) -> None:
+    provider = _StreamingProvider(["hel", "lo ", "world"])
+    async with running_core_app(provider, port=free_port) as (_app, host, port):
+        tui = ShiwarTuiApp(host, port)
+        async with tui.run_test():
+            await wait_until(lambda: "● connected" in _status_text(tui))
+
+            await _start_run(host, port)
+            await wait_until(lambda: "■ run  success" in _log_text(tui))
+
+            view = tui.query_one("#log-view", VerticalScroll)
+            blocks = [c for c in view.children if isinstance(c, LLMStreamBlock)]
+
+    assert len(blocks) == 1
+    assert str(blocks[0].content) == "hello world"
+
+
+# 模型请求调用一次工具的响应
+def _tool_use(name: str, params: dict[str, Any]) -> LlmResponse:
+    return LlmResponse(
+        stop_reason="tool_use",
+        content=[{"type": "tool_use", "id": "t1", "name": name, "input": params}],
+        tool_calls=[ToolCall(id="t1", name=name, input=params)],
+    )
+
+
+# 一次真实的工具调用（read_file）经过 socket 到 TUI：显示成一块可展开的工具块
+async def test_tui_shows_an_expandable_tool_block(free_port: int, tmp_path: Path) -> None:
+    (tmp_path / "a.txt").write_text("hello from file", encoding="utf-8")
+    provider = MockProvider([_tool_use("read_file", {"path": "a.txt"}), end_turn()])
+    async with running_core_app(provider, port=free_port) as (_app, host, port):
+        tui = ShiwarTuiApp(host, port)
+        async with tui.run_test() as pilot:
+            await wait_until(lambda: "● connected" in _status_text(tui))
+
+            await _start_run(host, port)
+            await wait_until(lambda: "■ run  success" in _log_text(tui))
+
+            blocks = list(tui.query(ToolCallBlock))
+            assert len(blocks) == 1
+            summary = str(blocks[0].query_one(".summary", Static).content)
+            assert "read_file" in summary
+            assert "hello from file" in summary
+
+            await pilot.pause()
+            await pilot.click(ToolCallBlock)
+            await pilot.pause()
+            assert "expanded" in blocks[0].classes
+            detail = str(blocks[0].query_one(".detail", Static).content)
+
+    assert "hello from file" in detail
 
 
 async def test_tui_replays_a_past_run_on_connect(free_port: int, tmp_path: Path) -> None:
