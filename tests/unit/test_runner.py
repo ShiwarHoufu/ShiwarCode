@@ -28,6 +28,8 @@ class _MockProvider:
         tool_schemas: list[dict[str, Any]],
         bus: EventBus,
         run_id: str,
+        *,
+        step: int = 0,
     ) -> LlmResponse:
         if self._exc is not None:
             raise self._exc
@@ -45,6 +47,8 @@ class _BlockingProvider:
         tool_schemas: list[dict[str, Any]],
         bus: EventBus,
         run_id: str,
+        *,
+        step: int = 0,
     ) -> LlmResponse:
         self.started.set()
         await asyncio.sleep(10)

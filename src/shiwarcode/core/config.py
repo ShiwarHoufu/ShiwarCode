@@ -32,6 +32,12 @@ class Settings(BaseSettings):
     llm_model: str = "deepseek-flash"  # DeepSeek 模型名，也可用 deepseek-v4-pro
     deepseek_api_key: SecretStr | None = None  # 不设则无法调用 LLM，provider 构造时会报错
 
+    # ---- trace（系统级统一时间线，调试用）----
+    trace_enabled: bool = True
+    trace_file: str = "~/.shiwar/traces/core.jsonl"
+    # 关掉后 LLM 层只记条数 / stop_reason / usage，不记完整 messages 和工具结果
+    trace_include_llm_payload: bool = True
+
     # 声明配置来源优先级：构造参数 > 环境变量 > .env > TOML > 字段默认值
     @classmethod
     def settings_customise_sources(

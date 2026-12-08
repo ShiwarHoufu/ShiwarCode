@@ -3,14 +3,22 @@ import fnmatch
 import logging
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from pydantic import BaseModel
 
 from shiwarcode.core.bus.envelope import EventPushEnvelope
+from shiwarcode.core.trace.record import TraceRecord
+from shiwarcode.core.trace.writer import TraceWriter
+from shiwarcode.core.transport.peer import format_peer
 
 logger = logging.getLogger(__name__)
 
 _DRAIN_TIMEOUT = 5.0  # 客户端这么久都读不走数据，就当作死连接摘掉
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
 
 
 # 事件类型是否命中订阅的 topic 列表（fnmatch 模式，如 "run.*"、"llm.token"）
@@ -26,8 +34,13 @@ class _Subscription:
 
 
 class IpcEventBroadcaster:
-    def __init__(self) -> None:
+    def __init__(self, trace: TraceWriter | None = None) -> None:
         self._subscriptions: list[_Subscription] = []
+        self._trace = trace
+
+    # CoreApp.run() 在 TraceWriter 就绪后调用；没设 trace 时广播照常工作，只是不记时间线
+    def set_trace(self, trace: TraceWriter | None) -> None:
+        self._trace = trace
 
     # 登记一个客户端连接，返回 subscription_id
     def subscribe(self, writer: asyncio.StreamWriter, topics: list[str]) -> str:
@@ -55,6 +68,18 @@ class IpcEventBroadcaster:
                 async with asyncio.timeout(_DRAIN_TIMEOUT):
                     sub.writer.write(envelope.model_dump_json().encode() + b"\n")
                     await sub.writer.drain()
+                if self._trace is not None:
+                    self._trace.emit(
+                        TraceRecord(
+                            ts=_now(),
+                            direction="CORE→CLIENT",
+                            layer="ipc",
+                            kind="push",
+                            run_id=event_dict.get("run_id"),
+                            client_id=format_peer(sub.writer.get_extra_info("peername")),
+                            data={"sub_id": sub.sub_id, "event_type": event_type},
+                        )
+                    )
             except (OSError, TimeoutError):
                 logger.debug("dropping subscription %s: writer is not writable", sub.sub_id)
                 dead.append(sub.writer)

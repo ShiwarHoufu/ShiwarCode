@@ -48,6 +48,7 @@ def daemon_env(port: int, tmp_path: Path) -> dict[str, str]:
         SHIWAR_LOG_FILE="",
         SHIWAR_LOG_LEVEL="WARNING",
         SHIWAR_CONFIG=str(tmp_path / "nope.toml"),
+        SHIWAR_TRACE_ENABLED="false",  # 跑测试不要往 ~/.shiwar/traces 里堆记录
     )
     return env
 
@@ -140,6 +141,8 @@ class MockProvider:
         tool_schemas: list[dict[str, Any]],
         bus: EventBus,
         run_id: str,
+        *,
+        step: int = 0,
     ) -> LlmResponse:
         if self._exc is not None:
             raise self._exc
@@ -157,6 +160,8 @@ class BlockingProvider:
         tool_schemas: list[dict[str, Any]],
         bus: EventBus,
         run_id: str,
+        *,
+        step: int = 0,
     ) -> LlmResponse:
         self.started.set()
         await asyncio.sleep(10)
@@ -168,12 +173,13 @@ def end_turn(text: str = "done") -> LlmResponse:
     return LlmResponse(stop_reason="end_turn", text=text, content=[{"type": "text", "text": text}])
 
 
-# 进程内 CoreApp 的配置：固定 host/port、不写日志文件、带一个假的 API key（过前置校验）
+# 进程内 CoreApp 的配置：固定 host/port、不写日志文件、关掉 trace、带一个假的 API key（过前置校验）
 def core_app_config(port: int) -> Settings:
     return Settings(
         host="127.0.0.1",
         port=port,
         log_file="",
+        trace_enabled=False,
         deepseek_api_key=SecretStr("test-key"),
     )
 

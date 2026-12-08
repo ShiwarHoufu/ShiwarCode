@@ -30,6 +30,9 @@ def test_defaults() -> None:
     assert s.max_steps == 20
     assert s.llm_model == "deepseek-flash"
     assert s.deepseek_api_key is None
+    assert s.trace_enabled is True
+    assert s.trace_file == "~/.shiwar/traces/core.jsonl"
+    assert s.trace_include_llm_payload is True
 
 
 def test_toml_overrides_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -147,6 +150,31 @@ def test_llm_settings_from_toml(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
 @pytest.mark.parametrize("value", ["0", "-1", "abc"])
 def test_invalid_max_steps_raises(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
     monkeypatch.setenv("SHIWAR_MAX_STEPS", value)
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_trace_settings_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_TRACE_ENABLED", "false")
+    monkeypatch.setenv("SHIWAR_TRACE_FILE", "/tmp/x.jsonl")
+    monkeypatch.setenv("SHIWAR_TRACE_INCLUDE_LLM_PAYLOAD", "no")
+    s = Settings()
+    assert s.trace_enabled is False
+    assert s.trace_file == "/tmp/x.jsonl"
+    assert s.trace_include_llm_payload is False
+
+
+def test_trace_settings_from_toml(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    toml = 'trace_enabled = false\ntrace_file = "traces/a.jsonl"\n'
+    use_toml(monkeypatch, tmp_path / "config.toml", toml)
+    s = Settings()
+    assert s.trace_enabled is False
+    assert s.trace_file == "traces/a.jsonl"
+    assert s.trace_include_llm_payload is True  # TOML 里没写的仍用默认值
+
+
+def test_invalid_trace_enabled_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_TRACE_ENABLED", "maybe")
     with pytest.raises(ValidationError):
         Settings()
 

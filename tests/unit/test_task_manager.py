@@ -125,15 +125,19 @@ def test_completing_a_task_clears_the_dependency(tmp_path: Path) -> None:
     assert manager.get(dep.id).status == "completed"
 
 
-# 依赖被清掉的任务，updated_at 也跟着变
+# 依赖被清掉的任务，updated_at 也跟着刷新
 def test_clearing_a_dependency_touches_the_other_task(tmp_path: Path) -> None:
     manager = _manager(tmp_path)
     dep = manager.create("dep")
     blocked = manager.create("blocked", blocked_by=[dep.id])
-    before = manager.get(blocked.id).updated_at
+    # 直接把文件里的时间改成明显更早的值，避免依赖时钟精度（同一微秒内两次操作会相等）
+    old = "2000-01-01T00:00:00+00:00"
+    raw = _raw(tmp_path)
+    raw[1]["updated_at"] = old
+    (tmp_path / _FILE).write_text(json.dumps(raw), encoding="utf-8")
 
     manager.update(dep.id, status="completed")
-    assert manager.get(blocked.id).updated_at > before
+    assert manager.get(blocked.id).updated_at != old
 
 
 # 多个任务都依赖同一个任务：一次全部清掉

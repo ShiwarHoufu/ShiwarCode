@@ -5,7 +5,10 @@ import signal
 import sys
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
+
+from pydantic import BaseModel
 
 import shiwarcode
 from shiwarcode.core.bus.commands import (
@@ -29,6 +32,8 @@ from shiwarcode.core.llm.base import LLMProvider
 from shiwarcode.core.logging_setup import setup_logging
 from shiwarcode.core.runner import AgentRunner
 from shiwarcode.core.runs import events_file, new_run_id
+from shiwarcode.core.trace.record import TraceRecord
+from shiwarcode.core.trace.writer import TraceWriter
 from shiwarcode.core.transport.ipc_broadcaster import IpcEventBroadcaster, matches_topic
 from shiwarcode.core.transport.socket_server import SocketServer
 
@@ -49,7 +54,24 @@ class CoreApp:
         self._bus = EventBus()
         self._broadcaster = IpcEventBroadcaster()
         self._bus.subscribe(self._broadcaster.handle)
+        # trace 按配置创建，run() 里初始化；在那之前广播照常工作，只是不记时间线
+        self._trace: TraceWriter | None = None
         self._current_run_task: asyncio.Task[None] | None = None
+
+    # EventBus 订阅者：把内部事件也写进 trace（layer=event）
+    async def _trace_event_handler(self, event: BaseModel) -> None:
+        assert self._trace is not None
+        data = event.model_dump(mode="json")
+        self._trace.emit(
+            TraceRecord(
+                ts=datetime.now(UTC),
+                direction="CORE",
+                layer="event",
+                kind="event",
+                run_id=data.get("run_id"),
+                data=data,
+            )
+        )
 
     # 取配置；run() 启动服务器之前一定已经就绪
     def _require_config(self) -> Settings:
@@ -89,7 +111,9 @@ class CoreApp:
             raise RpcError(RUN_IN_PROGRESS, "a run is already in progress")
 
         run_id = new_run_id()
-        runner = AgentRunner(config, bus=self._bus, provider=self._provider)
+        runner = AgentRunner(
+            config, bus=self._bus, provider=self._provider, trace=self._trace
+        )
         self._current_run_task = asyncio.create_task(self._run_guarded(runner, cmd.goal, run_id))
         return AgentRunResult(run_id=run_id)
 
@@ -158,11 +182,19 @@ class CoreApp:
         self._config = config
         setup_logging(config)
 
+        # trace：按配置创建，写文件和订阅总线都要在服务器启动前完成
+        if config.trace_enabled:
+            self._trace = TraceWriter(Path(config.trace_file).expanduser())
+            await self._trace.start()
+            self._bus.subscribe(self._trace_event_handler)
+            self._broadcaster.set_trace(self._trace)  # 广播时也记一条 push
+
         # 创建TCP服务器并注册RPC方法
         server = SocketServer(
             config.host,
             config.port,
             on_disconnect=self._broadcaster.unsubscribe,
+            trace=self._trace,
         )
         server.register("core.ping", self._ping_handler)
         server.register("agent.run", self._agent_run_handler)
@@ -188,6 +220,8 @@ class CoreApp:
             logger.info("shutting down")
             await self._cancel_current_run()
             await server.stop()
+            if self._trace is not None:
+                await self._trace.stop()  # 最后停：前面的收尾事件也记进去
 
 
 # 同步入口：启动 CoreApp 事件循环

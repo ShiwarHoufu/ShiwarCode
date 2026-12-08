@@ -3,6 +3,7 @@ import errno
 import json
 import logging
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
@@ -13,11 +14,15 @@ from shiwarcode.core.bus.envelope import (
     INVALID_REQUEST,
     METHOD_NOT_FOUND,
     PARSE_ERROR,
+    JsonRpcError,
     JsonRpcRequest,
     JsonRpcSuccess,
     RpcError,
     make_error,
 )
+from shiwarcode.core.trace.record import TraceRecord
+from shiwarcode.core.trace.writer import TraceWriter
+from shiwarcode.core.transport.peer import format_peer
 
 logger = logging.getLogger(__name__)
 
@@ -27,19 +32,30 @@ type CommandHandler = Callable[[dict[str, Any], asyncio.StreamWriter], Awaitable
 _MAX_LINE_BYTES = 1 * 1024 * 1024  # 单帧上限 1 MB
 
 
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
 class SocketServer:
     def __init__(
         self,
         host: str,
         port: int,
         on_disconnect: Callable[[asyncio.StreamWriter], None] | None = None,
+        trace: TraceWriter | None = None,
     ) -> None:
         self._host = host
         self._port = port
         self._on_disconnect = on_disconnect
+        self._trace = trace
         self._handlers: dict[str, CommandHandler] = {}
         self._server: asyncio.AbstractServer | None = None
         self._connections: set[asyncio.StreamWriter] = set()
+
+    # 连接的标识，写进 trace 的 client_id；拿不到 peername 时给个占位
+    @staticmethod
+    def _client_id(writer: asyncio.StreamWriter) -> str:
+        return format_peer(writer.get_extra_info("peername"))
 
     # 注册一个方法名对应的命令处理函数
     def register(self, method: str, handler: CommandHandler) -> None:
@@ -130,6 +146,18 @@ class SocketServer:
             await self._send(writer, make_error(None, INVALID_REQUEST, "Invalid Request", str(e)))
             return
 
+        if self._trace is not None:
+            self._trace.emit(
+                TraceRecord(
+                    ts=_now(),
+                    direction="CLIENT→CORE",
+                    layer="ipc",
+                    kind="command",
+                    client_id=self._client_id(writer),
+                    data={"method": req.method, "id": req.id, "params": req.params},
+                )
+            )
+
         handler = self._handlers.get(req.method)
         if handler is None:
             await self._send(
@@ -158,3 +186,14 @@ class SocketServer:
     async def _send(self, writer: asyncio.StreamWriter, msg: BaseModel) -> None:
         writer.write(msg.model_dump_json().encode() + b"\n")
         await writer.drain()
+        if self._trace is not None:
+            self._trace.emit(
+                TraceRecord(
+                    ts=_now(),
+                    direction="CORE→CLIENT",
+                    layer="ipc",
+                    kind="error" if isinstance(msg, JsonRpcError) else "response",
+                    client_id=self._client_id(writer),
+                    data=msg.model_dump(mode="json"),
+                )
+            )

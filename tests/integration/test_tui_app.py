@@ -70,7 +70,9 @@ class _StreamingProvider:
     def __init__(self, tokens: list[str]) -> None:
         self._tokens = tokens
 
-    async def chat(self, messages: Any, tool_schemas: Any, bus: EventBus, run_id: str) -> Any:
+    async def chat(
+        self, messages: Any, tool_schemas: Any, bus: EventBus, run_id: str, *, step: int = 0
+    ) -> Any:
         for token in self._tokens:
             await bus.publish(LlmTokenEvent(run_id=run_id, token=token))
         return end_turn("".join(self._tokens))

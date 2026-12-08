@@ -22,6 +22,8 @@ from shiwarcode.core.tools.builtin import (
     WriteFileTool,
 )
 from shiwarcode.core.tools.registry import ToolRegistry
+from shiwarcode.core.trace.provider import TracingProvider
+from shiwarcode.core.trace.writer import TraceWriter
 
 
 class AgentRunner:
@@ -34,12 +36,14 @@ class AgentRunner:
         provider: LLMProvider | None = None,
         extra_handlers: list[EventHandler] | None = None,
         runs_dir: Path | None = None,
+        trace: TraceWriter | None = None,
     ) -> None:
         self._config = config
         self._bus = bus
         self._provider = provider
         self._extra_handlers: list[EventHandler] = list(extra_handlers or [])
         self._runs_dir = runs_dir or RUNS_DIR
+        self._trace = trace
 
     # 用配置里的模型和 API key 构造 DeepSeek provider
     def _build_provider(self) -> DeepSeekProvider:
@@ -67,7 +71,13 @@ class AgentRunner:
     # 执行一次完整的 agent run，返回 run 目录；run.finished 在任何路径下都会发布
     async def run(self, goal: str, *, run_id: str | None = None) -> Path:
         # 先构造 provider：缺 API key 时在产生任何副作用（建 run 目录）之前就失败
-        provider = self._provider or self._build_provider()
+        provider: LLMProvider = self._provider or self._build_provider()
+        if self._trace is not None:  # 包一层：每次 chat() 前后写 trace
+            provider = TracingProvider(
+                provider,
+                self._trace,
+                include_payload=self._config.trace_include_llm_payload,
+            )
 
         run_id = run_id or new_run_id()
         run_path = ensure_run_dir(run_id, self._runs_dir)

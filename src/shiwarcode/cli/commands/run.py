@@ -5,6 +5,7 @@ import time
 
 from pydantic import BaseModel
 
+from shiwarcode.cli.console import use_utf8_output
 from shiwarcode.core.bus.events import (
     LlmTokenEvent,
     RunFinishedEvent,
@@ -70,15 +71,6 @@ class StdoutPrinter:
             print(f"[run] {event.status}{reason}  {event.steps} steps  {elapsed:.1f}s")
 
 
-# 统一用 UTF-8 输出：Windows 上 stdout 接到管道（如 Git Bash）时默认按 GBK 编码，中文会变乱码；
-# 遇到无法编码的字符用替换字符，而不是抛 UnicodeEncodeError
-def _use_utf8_output() -> None:
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is not None:
-            reconfigure(encoding="utf-8", errors="replace")
-
-
 # 异步核心
 async def _run_async(goal: str, config: Settings) -> int:
     # 实例化客户端并建立 TCP 连接
@@ -130,7 +122,7 @@ async def _run_async(goal: str, config: Settings) -> int:
 
 # 执行 shiwar run --goal "..." 命令
 def cmd_run(goal: str, config: Settings) -> None:
-    _use_utf8_output()
+    use_utf8_output()
     try:
         exit_code = asyncio.run(_run_async(goal, config))
     except KeyboardInterrupt:

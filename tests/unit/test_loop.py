@@ -25,8 +25,10 @@ class _MockProvider:
         tool_schemas: list[dict[str, Any]],
         bus: EventBus,
         run_id: str,
+        *,
+        step: int = 0,
     ) -> LlmResponse:
-        self.calls.append({"messages": list(messages), "tool_schemas": tool_schemas})
+        self.calls.append({"messages": list(messages), "tool_schemas": tool_schemas, "step": step})
         if self._exc is not None:
             raise self._exc
         return next(self._responses)
@@ -43,6 +45,8 @@ class _BlockingProvider:
         tool_schemas: list[dict[str, Any]],
         bus: EventBus,
         run_id: str,
+        *,
+        step: int = 0,
     ) -> LlmResponse:
         self.started.set()
         await asyncio.sleep(10)
@@ -254,3 +258,13 @@ async def test_provider_receives_messages_and_tool_schemas() -> None:
     await loop.run(ctx)
     assert provider.calls[0]["tool_schemas"] == registry.tool_schemas()
     assert provider.calls[0]["messages"] == [{"role": "user", "content": "test goal"}]
+    assert provider.calls[0]["step"] == 1  # 第一步就传 1，供 trace 定位
+
+
+# 每一步调用都带上当前步号
+async def test_provider_receives_the_current_step() -> None:
+    echo = ToolCallBlock(id="t1", name="echo", input={"msg": "hi"})
+    provider = _MockProvider([_tool_use(echo), _tool_use(echo), _end_turn()])
+    loop, _ = _make_loop(provider)
+    await loop.run(_ctx(max_steps=5))
+    assert [call["step"] for call in provider.calls] == [1, 2, 3]
