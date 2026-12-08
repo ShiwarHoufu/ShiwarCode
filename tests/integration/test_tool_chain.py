@@ -116,6 +116,46 @@ async def test_tool_chain_runs_for_real(free_port: int, tmp_path: Path) -> None:
     assert _logged_types(tmp_path, run_id) == collector.types()
 
 
+# 任务图端到端：模型用任务工具拆解工作、标记完成，tasks.json 落在 run 目录下
+async def test_task_graph_runs_for_real(free_port: int, tmp_path: Path) -> None:
+    provider = MockProvider(
+        [
+            _tool_use("t1", "task_create", {"subject": "第一步"}),
+            _tool_use("t2", "task_create", {"subject": "第二步", "blocked_by": [1]}),
+            _tool_use("t3", "task_update", {"task_id": 1, "status": "completed"}),
+            _tool_use("t4", "task_list", {}),
+            end_turn("all done"),
+        ]
+    )
+    async with running_core_app(provider, port=free_port) as (app, host, port):
+        collector = _Collector()
+        app._bus.subscribe(collector.handle)
+
+        resp = await _call(host, port, "agent.run", {"type": "agent.run", "goal": "plan"})
+        assert "error" not in resp, resp
+        run_id = resp["result"]["run_id"]
+        await asyncio.wait_for(collector.finished.wait(), timeout=15.0)
+
+    # 任务按 run 隔离，存在 runs/<run_id>/tasks.json
+    tasks = json.loads((tmp_path / "runs" / run_id / "tasks.json").read_text(encoding="utf-8"))
+    assert [(t["id"], t["subject"], t["status"], t["blocked_by"]) for t in tasks] == [
+        (1, "第一步", "completed", []),
+        (2, "第二步", "pending", []),  # #1 完成时自动把它从 blocked_by 里清掉了
+    ]
+
+    outputs = {
+        e.model_dump()["tool_name"]: e.model_dump()["output"]
+        for e in collector.events
+        if e.model_dump()["type"] == "tool.call_finished"
+    }
+    assert outputs["task_list"] == "[x] #1: 第一步\n[ ] #2: 第二步"
+
+    finished = collector.events[-1]
+    assert isinstance(finished, RunFinishedEvent)
+    assert finished.status == "success"
+    assert finished.steps == 5
+
+
 # 工具返回错误结果时不会中断 run：错误作为 tool_result 喂回模型，模型下一轮正常收尾
 async def test_failing_tool_does_not_stop_the_run(free_port: int, tmp_path: Path) -> None:
     provider = MockProvider(

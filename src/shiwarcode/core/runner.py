@@ -10,7 +10,17 @@ from shiwarcode.core.llm.base import LLMProvider
 from shiwarcode.core.llm.provider import DeepSeekProvider
 from shiwarcode.core.loop import AgentLoop
 from shiwarcode.core.runs import RUNS_DIR, ensure_run_dir, events_file, new_run_id
-from shiwarcode.core.tools.builtin import BashTool, ListDirTool, ReadFileTool, WriteFileTool
+from shiwarcode.core.task.manager import TaskManager
+from shiwarcode.core.tools.builtin import (
+    BashTool,
+    ListDirTool,
+    ReadFileTool,
+    TaskCreateTool,
+    TaskGetTool,
+    TaskListTool,
+    TaskUpdateTool,
+    WriteFileTool,
+)
 from shiwarcode.core.tools.registry import ToolRegistry
 
 
@@ -39,15 +49,19 @@ class AgentRunner:
             api_key=key.get_secret_value() if key else None,
         )
 
-    # 构建工具注册表：四个执行工具都以当前工作目录为根
+    # 构建工具注册表：四个执行工具都以当前工作目录为根，四个任务工具共享同一个 TaskManager
     # 注册顺序固定：tool_schemas() 按注册顺序返回，前缀稳定，模型的缓存才稳定
-    def _build_registry(self) -> ToolRegistry:
+    def _build_registry(self, task_manager: TaskManager) -> ToolRegistry:
         root = Path.cwd()
         registry = ToolRegistry()
         registry.register(ReadFileTool(root))
         registry.register(WriteFileTool(root))
         registry.register(ListDirTool(root))
         registry.register(BashTool(root))
+        registry.register(TaskCreateTool(task_manager))
+        registry.register(TaskUpdateTool(task_manager))
+        registry.register(TaskListTool(task_manager))
+        registry.register(TaskGetTool(task_manager))
         return registry
 
     # 执行一次完整的 agent run，返回 run 目录；run.finished 在任何路径下都会发布
@@ -62,7 +76,7 @@ class AgentRunner:
         for handler in self._extra_handlers:
             bus.subscribe(handler)
 
-        registry = self._build_registry()
+        registry = self._build_registry(TaskManager(run_path / "tasks.json"))
         loop = AgentLoop(provider, registry, bus)
 
         context = ExecutionContext(

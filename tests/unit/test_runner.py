@@ -11,6 +11,7 @@ from shiwarcode.core.bus.events import RunStartedEvent
 from shiwarcode.core.config import Settings
 from shiwarcode.core.llm.types import LlmResponse, ToolCallBlock
 from shiwarcode.core.runner import AgentRunner
+from shiwarcode.core.task.manager import TaskManager
 
 pytestmark = pytest.mark.usefixtures("isolated_env")
 
@@ -151,14 +152,18 @@ async def test_tool_call_is_executed_and_recorded(tmp_path: Path) -> None:
     assert events[-1]["steps"] == 2
 
 
-# 注册表里是四个执行工具，顺序固定（顺序变了会打掉模型的缓存前缀）
-def test_registry_has_the_four_execution_tools_in_a_stable_order() -> None:
-    registry = AgentRunner(Settings())._build_registry()
+# 注册表里是八个工具，顺序固定（顺序变了会打掉模型的缓存前缀）
+def test_registry_has_all_eight_tools_in_a_stable_order(tmp_path: Path) -> None:
+    registry = AgentRunner(Settings())._build_registry(TaskManager(tmp_path / "tasks.json"))
     assert [schema["name"] for schema in registry.tool_schemas()] == [
         "read_file",
         "write_file",
         "list_dir",
         "bash",
+        "task_create",
+        "task_update",
+        "task_list",
+        "task_get",
     ]
 
 
