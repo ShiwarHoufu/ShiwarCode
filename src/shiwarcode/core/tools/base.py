@@ -17,6 +17,8 @@ class BaseTool(ABC):
     name: str
     description: str
     input_schema: dict[str, Any]
+    # 单次调用允许跑多久（秒）；invoke_tool 默认用它，耗时的工具（bash）自己调大
+    timeout: float = 10.0
 
     # 执行工具调用，返回结果或错误
     @abstractmethod

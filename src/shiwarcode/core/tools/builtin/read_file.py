@@ -2,6 +2,7 @@ from pathlib import Path
 from typing import Any
 
 from shiwarcode.core.tools.base import BaseTool, ToolResult
+from shiwarcode.core.tools.workspace import resolve_in_workspace
 
 _MAX_BYTES = 512 * 1024  # 512 KB
 
@@ -31,9 +32,7 @@ class ReadFileTool(BaseTool):
     # 读取文件内容；超 512KB 截断；工作目录之外的文件一律拒绝
     async def invoke(self, params: dict[str, Any]) -> ToolResult:
         path_str = str(params["path"])
-        path = (self._root / path_str).resolve()
-        if not path.is_relative_to(self._root):
-            raise PermissionError(f"path outside the workspace: {path_str}")
+        path = resolve_in_workspace(self._root, path_str)
 
         raw = path.read_bytes()  # 文件不存在时抛 FileNotFoundError
         truncated = len(raw) > _MAX_BYTES

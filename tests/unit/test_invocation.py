@@ -76,6 +76,20 @@ class _SlowTool(BaseTool):
         return ToolResult(content="never")
 
 
+class _SleepTool(BaseTool):
+    name = "sleep"
+    description = "Sleeps for a fixed delay"
+    input_schema = _EMPTY_SCHEMA
+
+    def __init__(self, delay: float, timeout: float = 10.0) -> None:
+        self._delay = delay
+        self.timeout = timeout
+
+    async def invoke(self, params: dict[str, Any]) -> ToolResult:
+        await asyncio.sleep(self._delay)
+        return ToolResult(content="slept")
+
+
 def _tc(name: str, params: dict[str, Any] | None = None, uid: str = "t1") -> ToolCallBlock:
     return ToolCallBlock(id=uid, name=name, input=params or {})
 
@@ -169,6 +183,28 @@ async def test_timeout_fails_and_cancels_the_tool() -> None:
     assert result.content == "tool timed out after 0.01s"
     assert tool.cancelled
     assert _names(events) == ["ToolCallStartedEvent", "ToolCallFailedEvent"]
+
+
+async def test_tools_have_a_default_timeout() -> None:
+    assert _EchoTool().timeout == 10.0
+
+
+# 不传 timeout 时用工具自己声明的 timeout，而不是某个全局默认值
+async def test_tool_own_timeout_is_used_by_default() -> None:
+    bus = EventBus()
+    events = _events(bus)
+    result = await invoke_tool(_registry(_SleepTool(10, timeout=0.01)), _tc("sleep"), bus, "r1")
+    assert result.is_error
+    assert result.error_type == "timeout"
+    assert result.content == "tool timed out after 0.01s"
+    assert _names(events) == ["ToolCallStartedEvent", "ToolCallFailedEvent"]
+
+
+# 显式传入的 timeout 覆盖工具自己的（工具的 timeout 太短也照常成功）
+async def test_explicit_timeout_overrides_the_tool_timeout() -> None:
+    tool = _SleepTool(0.05, timeout=0.01)
+    result = await invoke_tool(_registry(tool), _tc("sleep"), EventBus(), "r1", timeout=1.0)
+    assert result == ToolResult(content="slept")
 
 
 async def test_cancellation_propagates() -> None:

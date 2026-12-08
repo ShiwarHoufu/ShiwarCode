@@ -13,16 +13,15 @@ from shiwarcode.core.llm.types import ToolCallBlock
 from shiwarcode.core.tools.base import ToolResult
 from shiwarcode.core.tools.registry import ToolRegistry
 
-_DEFAULT_TIMEOUT: float = 10.0
-
 
 # 校验参数、限时调用工具、发布进度事件，返回 ToolResult（不抛异常）
+# timeout 不传时用工具自己声明的 BaseTool.timeout
 async def invoke_tool(
     registry: ToolRegistry,
     tool_call: ToolCallBlock,
     bus: EventBus,
     run_id: str,
-    timeout: float = _DEFAULT_TIMEOUT,
+    timeout: float | None = None,
 ) -> ToolResult:
     t0 = time.monotonic()
 
@@ -56,11 +55,12 @@ async def invoke_tool(
             elapsed(),
         )
 
+    limit = tool.timeout if timeout is None else timeout
     try:
-        result = await asyncio.wait_for(tool.invoke(dict(tool_call.input)), timeout=timeout)
+        result = await asyncio.wait_for(tool.invoke(dict(tool_call.input)), timeout=limit)
     except TimeoutError:
         return await _fail(
-            bus, run_id, tool_call, "timeout", f"tool timed out after {timeout}s", elapsed()
+            bus, run_id, tool_call, "timeout", f"tool timed out after {limit}s", elapsed()
         )
     except Exception as exc:  # CancelledError 是 BaseException，不会被这里吞掉
         return await _fail(
