@@ -123,6 +123,18 @@ _TOOL = {"run_id": "r1", "tool_use_id": "t1", "tool_name": "read_file"}
 _FAILED_TOOL = {**_TOOL, "error_type": "timeout", "error_message": "x", "elapsed_ms": 1}
 
 
+# output 是可选字段：不带时默认为空串，老事件照样能校验
+def test_tool_call_finished_event_output_defaults_to_empty() -> None:
+    evt = ToolCallFinishedEvent(**_TOOL, elapsed_ms=3)
+    assert evt.output == ""
+
+
+def test_tool_call_finished_event_round_trips_output() -> None:
+    evt = ToolCallFinishedEvent(**_TOOL, elapsed_ms=3, output="hello\n")
+    evt2 = ToolCallFinishedEvent.model_validate_json(evt.model_dump_json())
+    assert evt2.output == "hello\n"
+
+
 @pytest.mark.parametrize(
     "payload,expected",
     [

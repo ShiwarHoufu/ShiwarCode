@@ -7,7 +7,7 @@ from pydantic import BaseModel
 from shiwarcode.core.bus.event_bus import EventBus
 from shiwarcode.core.llm.types import ToolCallBlock
 from shiwarcode.core.tools.base import BaseTool, ToolResult
-from shiwarcode.core.tools.invocation import invoke_tool
+from shiwarcode.core.tools.invocation import _MAX_EVENT_OUTPUT, invoke_tool
 from shiwarcode.core.tools.registry import ToolRegistry
 
 _EMPTY_SCHEMA: dict[str, Any] = {"type": "object", "properties": {}, "required": []}
@@ -125,6 +125,41 @@ async def test_successful_call_publishes_started_then_finished() -> None:
     assert events[0].params == {"msg": "hi"}
     assert events[0].tool_use_id == "t1"
     assert events[1].elapsed_ms >= 0
+
+
+# 成功调用的 tool.call_finished 带上工具输出
+async def test_finished_event_carries_the_tool_output() -> None:
+    bus = EventBus()
+    events = _events(bus)
+    await invoke_tool(_registry(_EchoTool()), _tc("echo", {"msg": "hi"}), bus, "r1")
+    assert events[1].output == "hi"
+
+
+# 超长输出在事件里被截断，喂给模型的 ToolResult 仍是完整内容
+async def test_finished_event_output_is_truncated_but_the_result_is_not() -> None:
+    bus = EventBus()
+    events = _events(bus)
+    long = "a" * (_MAX_EVENT_OUTPUT + 10)
+    result = await invoke_tool(_registry(_EchoTool()), _tc("echo", {"msg": long}), bus, "r1")
+    assert events[1].output == "a" * _MAX_EVENT_OUTPUT + "\n[truncated]"
+    assert result.content == long
+
+
+# 刚好到上限的输出不截断
+async def test_finished_event_output_at_the_limit_is_not_truncated() -> None:
+    bus = EventBus()
+    events = _events(bus)
+    exact = "a" * _MAX_EVENT_OUTPUT
+    await invoke_tool(_registry(_EchoTool()), _tc("echo", {"msg": exact}), bus, "r1")
+    assert events[1].output == exact
+
+
+# 失败的调用走 tool.call_failed，没有 output 字段
+async def test_failed_event_has_no_output() -> None:
+    bus = EventBus()
+    events = _events(bus)
+    await invoke_tool(_registry(_FailingTool()), _tc("failing"), bus, "r1")
+    assert not hasattr(events[1], "output")
 
 
 async def test_unknown_tool_fails_with_runtime_error() -> None:

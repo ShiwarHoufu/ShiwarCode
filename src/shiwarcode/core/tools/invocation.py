@@ -13,6 +13,15 @@ from shiwarcode.core.llm.types import ToolCallBlock
 from shiwarcode.core.tools.base import ToolResult
 from shiwarcode.core.tools.registry import ToolRegistry
 
+_MAX_EVENT_OUTPUT = 8 * 1024  # 事件里最多带 8K 字符的工具输出
+
+
+# 截断工具输出，只用于事件和显示；喂给模型的 ToolResult.content 始终是完整的
+def _preview(content: str) -> str:
+    if len(content) <= _MAX_EVENT_OUTPUT:
+        return content
+    return content[:_MAX_EVENT_OUTPUT] + "\n[truncated]"
+
 
 # 校验参数、限时调用工具、发布进度事件，返回 ToolResult（不抛异常）
 # timeout 不传时用工具自己声明的 BaseTool.timeout
@@ -78,11 +87,11 @@ async def invoke_tool(
             run_id=run_id,
             tool_use_id=tool_call.id,
             tool_name=tool_call.name,
-            elapsed_ms=ms
+            elapsed_ms=ms,
+            output=_preview(result.content),
         )
     )
     return result
-
 
 
 # 发布 tool.call_failed 并返回失败的 ToolResult
