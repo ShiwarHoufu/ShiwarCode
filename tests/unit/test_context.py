@@ -18,6 +18,32 @@ def test_existing_messages_are_kept() -> None:
     assert _ctx(messages=seeded).messages == seeded
 
 
+# 会话历史原样保留，goal 不会再被追加成新的一条
+def test_session_history_is_kept_verbatim() -> None:
+    history = [
+        {"role": "user", "content": "earlier"},
+        {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
+        {"role": "user", "content": "now"},
+    ]
+    ctx = _ctx(goal="ignored", messages=[dict(m) for m in history])
+    assert ctx.messages == history
+
+
+# 没有笔记时 system prompt 就是基础提示
+def test_empty_notes_leave_system_prompt_untouched() -> None:
+    assert _ctx().system_prompt("BASE") == "BASE"
+    assert _ctx(session_notes="  \n\t").system_prompt("BASE") == "BASE"
+
+
+# 有笔记时追加 Session Notes 小节，并提醒模型用 note_save 记持久事实
+def test_notes_are_injected_into_system_prompt() -> None:
+    ctx = _ctx(session_notes="\nPython 3.12\nUse uv\n")
+    prompt = ctx.system_prompt("BASE")
+
+    assert prompt.startswith("BASE\n\n## Session Notes\nPython 3.12\nUse uv")
+    assert prompt.endswith("Remember durable facts by calling note_save.")
+
+
 def test_initial_state() -> None:
     ctx = _ctx()
     assert ctx.step == 0

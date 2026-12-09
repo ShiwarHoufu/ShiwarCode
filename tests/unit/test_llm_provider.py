@@ -9,6 +9,7 @@ from anthropic.types import TextBlock, ToolUseBlock, Usage
 from pydantic import BaseModel
 
 from shiwarcode.core.bus.event_bus import EventBus
+from shiwarcode.core.llm.base import DEFAULT_SYSTEM_PROMPT
 from shiwarcode.core.llm.provider import DeepSeekProvider
 from shiwarcode.core.llm.types import ToolCallBlock, UsageStats
 
@@ -140,10 +141,19 @@ async def test_chat_sends_expected_request() -> None:
     assert kwargs["thinking"] == {"type": "disabled"}
     assert kwargs["messages"] is messages
     assert kwargs["tools"] is tools
-    assert isinstance(kwargs["system"], str) and kwargs["system"]
+    assert kwargs["system"] == DEFAULT_SYSTEM_PROMPT
     # DeepSeek 的缓存是自动的，tool_choice 保持默认的 auto
     assert "cache_control" not in kwargs
     assert "tool_choice" not in kwargs
+
+
+# 调用方传入的 system 原样使用，不再固定写死
+async def test_chat_uses_custom_system_prompt() -> None:
+    client = _FakeClient(_FakeStream([], _final([])))
+    await DeepSeekProvider("deepseek-flash", client=client).chat(
+        messages=[], tool_schemas=[], bus=EventBus(), run_id="r1", system="CUSTOM"
+    )
+    assert client.messages.kwargs["system"] == "CUSTOM"
 
 
 async def test_chat_omits_tools_when_there_are_none() -> None:

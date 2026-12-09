@@ -4,15 +4,11 @@ import anthropic
 
 from shiwarcode.core.bus.event_bus import EventBus
 from shiwarcode.core.bus.events import LlmModelSelectedEvent, LlmTokenEvent, LlmUsageEvent
+from shiwarcode.core.llm.base import DEFAULT_SYSTEM_PROMPT
 from shiwarcode.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
 
 _DEEPSEEK_BASE_URL = "https://api.deepseek.com/anthropic"
 _MAX_TOKENS = 8192  # DeepSeek 非思考模式的默认值
-_SYSTEM_PROMPT = (
-    "You are a helpful AI assistant. "
-    "Use the available tools to complete the user's goal. "
-    "When the goal is fully achieved, respond with a final answer and do not call any more tools."
-)
 
 
 class DeepSeekProvider:
@@ -40,13 +36,14 @@ class DeepSeekProvider:
         run_id: str,
         *,
         step: int = 0,
+        system: str | None = None,
     ) -> LlmResponse:
         await bus.publish(LlmModelSelectedEvent(run_id=run_id, model=self._model))
 
         kwargs: dict[str, Any] = {
             "model": self._model,
             "max_tokens": _MAX_TOKENS,
-            "system": _SYSTEM_PROMPT,
+            "system": system or DEFAULT_SYSTEM_PROMPT,
             "messages": messages,
             # S1 不启用思考模式；S7 打开后 content 里的 thinking 块同样要原样回放
             "thinking": {"type": "disabled"},

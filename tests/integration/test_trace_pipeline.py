@@ -113,7 +113,11 @@ async def test_trace_without_llm_payload(free_port: int, tmp_path: Path) -> None
         await _run_once(host, port)
 
     llm = [r for r in _records(trace_file) if r["layer"] == "llm"]
-    assert llm[0]["data"] == {"message_count": 1, "tool_count": 8}
+    call_data = llm[0]["data"]
+    assert call_data["message_count"] == 1
+    assert call_data["tool_count"] == 8
+    assert call_data["system_chars"] > 0  # 只记长度，不记 system prompt 原文
+    assert "system" not in call_data
     assert "secret answer" not in trace_file.read_text(encoding="utf-8")
 
 

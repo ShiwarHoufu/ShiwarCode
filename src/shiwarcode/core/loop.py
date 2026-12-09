@@ -4,7 +4,7 @@ import logging
 from shiwarcode.core.bus.event_bus import EventBus
 from shiwarcode.core.bus.events import StepFinishedEvent, StepStartedEvent
 from shiwarcode.core.context import ExecutionContext
-from shiwarcode.core.llm.base import LLMProvider
+from shiwarcode.core.llm.base import DEFAULT_SYSTEM_PROMPT, LLMProvider
 from shiwarcode.core.tools.invocation import invoke_tool
 from shiwarcode.core.tools.registry import ToolRegistry
 
@@ -42,6 +42,7 @@ class AgentLoop:
                 bus=self._bus,
                 run_id=context.run_id,
                 step=context.step,
+                system=context.system_prompt(DEFAULT_SYSTEM_PROMPT),
             )
         except asyncio.CancelledError:
             context.mark_failed("cancelled")

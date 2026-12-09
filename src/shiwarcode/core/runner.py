@@ -10,10 +10,13 @@ from shiwarcode.core.llm.base import LLMProvider
 from shiwarcode.core.llm.provider import DeepSeekProvider
 from shiwarcode.core.loop import AgentLoop
 from shiwarcode.core.runs import RUNS_DIR, ensure_run_dir, events_file, new_run_id
+from shiwarcode.core.session.model import Session
+from shiwarcode.core.session.store import SessionStore
 from shiwarcode.core.task.manager import TaskManager
 from shiwarcode.core.tools.builtin import (
     BashTool,
     ListDirTool,
+    NoteSaveTool,
     ReadFileTool,
     TaskCreateTool,
     TaskGetTool,
@@ -55,7 +58,14 @@ class AgentRunner:
 
     # 构建工具注册表：四个执行工具都以当前工作目录为根，四个任务工具共享同一个 TaskManager
     # 注册顺序固定：tool_schemas() 按注册顺序返回，前缀稳定，模型的缓存才稳定
-    def _build_registry(self, task_manager: TaskManager) -> ToolRegistry:
+    def _build_registry(
+        self,
+        task_manager: TaskManager,
+        *,
+        session: Session | None = None,
+        store: SessionStore | None = None,
+        run_id: str | None = None,
+    ) -> ToolRegistry:
         root = Path.cwd()
         registry = ToolRegistry()
         registry.register(ReadFileTool(root))
@@ -66,10 +76,20 @@ class AgentRunner:
         registry.register(TaskUpdateTool(task_manager))
         registry.register(TaskListTool(task_manager))
         registry.register(TaskGetTool(task_manager))
+        # 会话专用的工具放在最后，前八个工具的前缀保持不变
+        if session is not None and store is not None and run_id is not None:
+            registry.register(NoteSaveTool(store, session.id, run_id))
         return registry
 
     # 执行一次完整的 agent run，返回 run 目录；run.finished 在任何路径下都会发布
-    async def run(self, goal: str, *, run_id: str | None = None) -> Path:
+    async def run(
+        self,
+        goal: str,
+        *,
+        run_id: str | None = None,
+        session: Session | None = None,
+        store: SessionStore | None = None,
+    ) -> Path:
         # 先构造 provider：缺 API key 时在产生任何副作用（建 run 目录）之前就失败
         provider: LLMProvider = self._provider or self._build_provider()
         if self._trace is not None:  # 包一层：每次 chat() 前后写 trace
@@ -82,17 +102,33 @@ class AgentRunner:
         run_id = run_id or new_run_id()
         run_path = ensure_run_dir(run_id, self._runs_dir)
 
+        # 会话模式下先回放完整 thread 和 notes；本轮 user 消息由 manager 事先写入
+        if session is not None and store is not None:
+            history = store.read_messages(session.id)
+            notes = store.read_notes(session.id)
+        else:
+            history = []
+            notes = ""
+        prefill_len = len(history)
+
         bus = self._bus if self._bus is not None else EventBus()
         for handler in self._extra_handlers:
             bus.subscribe(handler)
 
-        registry = self._build_registry(TaskManager(run_path / "tasks.json"))
+        registry = self._build_registry(
+            TaskManager(run_path / "tasks.json"),
+            session=session,
+            store=store,
+            run_id=run_id,
+        )
         loop = AgentLoop(provider, registry, bus)
 
         context = ExecutionContext(
             run_id=run_id,
             goal=goal,
             max_steps=self._config.max_steps,
+            session_notes=notes,
+            messages=[dict(m) for m in history],
         )
 
         cancelled: asyncio.CancelledError | None = None
@@ -123,6 +159,10 @@ class AgentRunner:
             # 总线可能是守护进程里那条全局的：只加不减的话，run 越多、每次 publish 要遍历的越多
             for handler in (*self._extra_handlers, *added):
                 bus.unsubscribe(handler)
+
+        # 只回写本轮新增的消息；失败/取消的轮次也写，下一次读的时候会修复孤儿 tool block
+        if session is not None and store is not None:
+            store.append_messages(session.id, context.messages[prefill_len:], run_id=run_id)
 
         if cancelled is not None:  # 收尾（run.finished 落盘）之后再把取消抛出去
             raise cancelled

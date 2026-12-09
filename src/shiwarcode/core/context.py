@@ -20,6 +20,7 @@ class ExecutionContext:
     run_id: str
     goal: str
     max_steps: int
+    session_notes: str = ""  # 会话中沉淀的持久事实，注入 system prompt
     messages: list[dict[str, Any]] = field(default_factory=list)
     step: int = 0
     status: RunStatus = "running"
@@ -29,6 +30,17 @@ class ExecutionContext:
     def __post_init__(self) -> None:
         if not self.messages:
             self.messages.append({"role": "user", "content": self.goal})
+
+    # 返回本次 run 的 system prompt，有会话笔记时追加到后面
+    def system_prompt(self, base: str) -> str:
+        if not self.session_notes.strip():
+            return base
+        return (
+            base
+            + "\n\n## Session Notes\n"
+            + self.session_notes.strip()
+            + "\n\nRemember durable facts by calling note_save."
+        )
 
     # 把 LLM 响应的 content blocks 原样追加为 assistant 消息
     def add_assistant_message(self, content: list[dict[str, Any]]) -> None:

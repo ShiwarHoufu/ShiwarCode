@@ -29,6 +29,7 @@ class _SlowProvider:
         run_id: str,
         *,
         step: int = 0,
+        system: str | None = None,
     ) -> LlmResponse:
         await asyncio.sleep(self._delay)
         return end_turn()

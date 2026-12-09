@@ -6,6 +6,7 @@ from pydantic import BaseModel
 
 from shiwarcode.core.bus.event_bus import EventBus
 from shiwarcode.core.context import ExecutionContext
+from shiwarcode.core.llm.base import DEFAULT_SYSTEM_PROMPT
 from shiwarcode.core.llm.types import LlmResponse, ToolCallBlock
 from shiwarcode.core.loop import AgentLoop
 from shiwarcode.core.tools.base import BaseTool, ToolResult
@@ -27,8 +28,16 @@ class _MockProvider:
         run_id: str,
         *,
         step: int = 0,
+        system: str | None = None,
     ) -> LlmResponse:
-        self.calls.append({"messages": list(messages), "tool_schemas": tool_schemas, "step": step})
+        self.calls.append(
+            {
+                "messages": list(messages),
+                "tool_schemas": tool_schemas,
+                "step": step,
+                "system": system,
+            }
+        )
         if self._exc is not None:
             raise self._exc
         return next(self._responses)
@@ -47,6 +56,7 @@ class _BlockingProvider:
         run_id: str,
         *,
         step: int = 0,
+        system: str | None = None,
     ) -> LlmResponse:
         self.started.set()
         await asyncio.sleep(10)
@@ -259,6 +269,22 @@ async def test_provider_receives_messages_and_tool_schemas() -> None:
     assert provider.calls[0]["tool_schemas"] == registry.tool_schemas()
     assert provider.calls[0]["messages"] == [{"role": "user", "content": "test goal"}]
     assert provider.calls[0]["step"] == 1  # 第一步就传 1，供 trace 定位
+    assert provider.calls[0]["system"] == DEFAULT_SYSTEM_PROMPT
+
+
+# 会话笔记通过 context 注入 system prompt 后传给 provider
+async def test_provider_receives_session_notes_in_system_prompt() -> None:
+    provider = _MockProvider([_end_turn()])
+    loop, _ = _make_loop(provider)
+    ctx = _ctx()
+    ctx.session_notes = "Python 3.12"
+
+    await loop.run(ctx)
+
+    system = provider.calls[0]["system"]
+    assert system.startswith(DEFAULT_SYSTEM_PROMPT)
+    assert "## Session Notes" in system
+    assert "Python 3.12" in system
 
 
 # 每一步调用都带上当前步号

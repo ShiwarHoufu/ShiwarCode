@@ -11,6 +11,8 @@ from shiwarcode.core.bus.events import RunStartedEvent
 from shiwarcode.core.config import Settings
 from shiwarcode.core.llm.types import LlmResponse, ToolCallBlock
 from shiwarcode.core.runner import AgentRunner
+from shiwarcode.core.session.model import Session, SessionMode
+from shiwarcode.core.session.store import SessionStore
 from shiwarcode.core.task.manager import TaskManager
 
 pytestmark = pytest.mark.usefixtures("isolated_env")
@@ -30,6 +32,7 @@ class _MockProvider:
         run_id: str,
         *,
         step: int = 0,
+        system: str | None = None,
     ) -> LlmResponse:
         if self._exc is not None:
             raise self._exc
@@ -49,14 +52,53 @@ class _BlockingProvider:
         run_id: str,
         *,
         step: int = 0,
+        system: str | None = None,
     ) -> LlmResponse:
         self.started.set()
         await asyncio.sleep(10)
         return LlmResponse(stop_reason="end_turn")
 
 
+# 记录每次 LLM 入参、返回固定响应的假 provider
+class _CapturingProvider:
+    def __init__(self, response: LlmResponse) -> None:
+        self.response = response
+        self.calls: list[dict[str, Any]] = []
+
+    async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tool_schemas: list[dict[str, Any]],
+        bus: EventBus,
+        run_id: str,
+        *,
+        step: int = 0,
+        system: str | None = None,
+    ) -> LlmResponse:
+        self.calls.append(
+            {
+                "messages": [dict(m) for m in messages],
+                "tool_schemas": tool_schemas,
+                "system": system,
+            }
+        )
+        return self.response
+
+
 def _end_turn(text: str = "done") -> LlmResponse:
     return LlmResponse(stop_reason="end_turn", text=text, content=[{"type": "text", "text": text}])
+
+
+# 构造一个最小 Session，测试里通常只关心 id / mode / status
+def _session(sid: str = "sess-1", mode: SessionMode = "chat") -> Session:
+    return Session(
+        id=sid,
+        mode=mode,
+        status="active",
+        title="",
+        created_at="2026-12-09T10:00:00+00:00",
+        updated_at="2026-12-09T10:00:00+00:00",
+    )
 
 
 def _read_file(path: str) -> LlmResponse:
@@ -263,3 +305,112 @@ async def test_run_leaves_the_injected_bus_as_it_found_it(tmp_path: Path) -> Non
     calls.clear()
     await bus.publish(RunStartedEvent(run_id="r2", goal="later"))
     assert calls == ["permanent"]  # run 期间加的 writer 和 extra_handlers 都已摘掉
+
+
+# 会话 run 的注册表在前八个工具之后追加 note_save，原有前缀不变
+def test_session_registry_appends_note_save(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    registry = AgentRunner(Settings())._build_registry(
+        TaskManager(tmp_path / "tasks.json"),
+        session=_session(),
+        store=store,
+        run_id="run-1",
+    )
+
+    names = [schema["name"] for schema in registry.tool_schemas()]
+    assert names == [
+        "read_file",
+        "write_file",
+        "list_dir",
+        "bash",
+        "task_create",
+        "task_update",
+        "task_list",
+        "task_get",
+        "note_save",
+    ]
+
+
+# 会话 run 从 thread 预填 messages、把 notes 注入 system，结束后只回写本轮增量
+async def test_session_history_and_notes_are_injected(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    session = _session()
+    store.write_meta(session)
+    store.append_message(session.id, "user", "remember python")
+    store.append_note(session.id, "Python 3.12", "run-old")
+
+    provider = _CapturingProvider(_end_turn())
+    runs_dir = tmp_path / "runs"
+    run_path = await AgentRunner(Settings(), provider=provider, runs_dir=runs_dir).run(
+        "remember python",
+        run_id="run-new",
+        session=session,
+        store=store,
+    )
+
+    call = provider.calls[0]
+    assert call["messages"] == [{"role": "user", "content": "remember python"}]
+    assert "## Session Notes" in str(call["system"])
+    assert "Python 3.12" in str(call["system"])
+    assert run_path == runs_dir / "run-new"
+    assert store.read_messages(session.id) == [
+        {"role": "user", "content": "remember python"},
+        {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
+    ]
+
+
+# 会话 run 里模型可以调用 note_save，笔记真的落到 notes.md
+async def test_session_run_can_call_note_save(tmp_path: Path) -> None:
+    class _NoteProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def chat(
+            self,
+            messages: list[dict[str, Any]],
+            tool_schemas: list[dict[str, Any]],
+            bus: EventBus,
+            run_id: str,
+            *,
+            step: int = 0,
+            system: str | None = None,
+        ) -> LlmResponse:
+            self.calls += 1
+            if self.calls == 1:
+                params = {"content": "Use Python 3.12"}
+                return LlmResponse(
+                    stop_reason="tool_use",
+                    content=[
+                        {"type": "tool_use", "id": "n1", "name": "note_save", "input": params}
+                    ],
+                    tool_calls=[ToolCallBlock(id="n1", name="note_save", input=params)],
+                )
+            return _end_turn("noted")
+
+    store = SessionStore(tmp_path / "sessions")
+    session = _session()
+    store.append_message(session.id, "user", "remember python")
+    runner = AgentRunner(Settings(), provider=_NoteProvider(), runs_dir=tmp_path / "runs")
+
+    await runner.run("remember python", run_id="run-1", session=session, store=store)
+
+    notes = store.read_notes(session.id)
+    assert "Use Python 3.12" in notes
+    assert "run-1" in notes
+
+
+# 会话 run 被取消时不抛错地回写增量；thread 至少保持在本轮 user 消息
+async def test_cancelled_session_run_keeps_thread_consistent(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    session = _session()
+    store.append_message(session.id, "user", "g")
+
+    provider = _BlockingProvider()
+    runner = AgentRunner(Settings(), provider=provider, runs_dir=tmp_path / "runs")
+    task = asyncio.create_task(runner.run("g", run_id="run-1", session=session, store=store))
+    await provider.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert store.read_messages(session.id) == [{"role": "user", "content": "g"}]

@@ -37,6 +37,7 @@ class TracingProvider:
         run_id: str,
         *,
         step: int = 0,
+        system: str | None = None,
     ) -> LlmResponse:
         call_data: dict[str, Any]
         if self._include_payload:
@@ -45,9 +46,14 @@ class TracingProvider:
             call_data = {
                 "messages": copy.deepcopy(messages),
                 "tool_schemas": copy.deepcopy(tool_schemas),
+                "system": system,
             }
         else:
-            call_data = {"message_count": len(messages), "tool_count": len(tool_schemas)}
+            call_data = {
+                "message_count": len(messages),
+                "tool_count": len(tool_schemas),
+                "system_chars": len(system or ""),
+            }
 
         self._trace.emit(
             TraceRecord(
@@ -62,7 +68,9 @@ class TracingProvider:
         )
 
         t0 = time.monotonic()
-        result = await self._inner.chat(messages, tool_schemas, bus, run_id, step=step)
+        result = await self._inner.chat(
+            messages, tool_schemas, bus, run_id, step=step, system=system
+        )
         latency_ms = int((time.monotonic() - t0) * 1000)
 
         usage = dataclasses.asdict(result.usage) if result.usage else {}

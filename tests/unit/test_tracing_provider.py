@@ -24,9 +24,16 @@ class _FakeProvider:
         run_id: str,
         *,
         step: int = 0,
+        system: str | None = None,
     ) -> LlmResponse:
         self.calls.append(
-            {"messages": messages, "tool_schemas": tool_schemas, "run_id": run_id, "step": step}
+            {
+                "messages": messages,
+                "tool_schemas": tool_schemas,
+                "run_id": run_id,
+                "step": step,
+                "system": system,
+            }
         )
         if isinstance(self._response, Exception):
             raise self._response
@@ -83,7 +90,7 @@ async def test_payload_includes_the_full_content(tmp_path: Path) -> None:
     await writer.stop()
 
     call, response = _records(path)
-    assert call["data"] == {"messages": messages, "tool_schemas": schemas}
+    assert call["data"] == {"messages": messages, "tool_schemas": schemas, "system": None}
     assert response["data"]["stop_reason"] == "tool_use"
     assert response["data"]["text"] == "let me look"
     assert response["data"]["tool_calls"] == [
@@ -110,7 +117,7 @@ async def test_without_payload_only_summaries_are_recorded(tmp_path: Path) -> No
     await writer.stop()
 
     call, response = _records(path)
-    assert call["data"] == {"message_count": 1, "tool_count": 1}
+    assert call["data"] == {"message_count": 1, "tool_count": 1, "system_chars": 0}
     assert response["data"] == {
         "stop_reason": "tool_use",
         "usage": {
@@ -151,8 +158,40 @@ async def test_delegates_to_the_inner_provider(tmp_path: Path) -> None:
 
     assert result == _response()
     assert inner.calls == [
-        {"messages": messages, "tool_schemas": schemas, "run_id": "r1", "step": 3}
+        {
+            "messages": messages,
+            "tool_schemas": schemas,
+            "run_id": "r1",
+            "step": 3,
+            "system": None,
+        }
     ]
+
+
+# system prompt 原样透传给真实 provider，并记进 payload
+async def test_system_prompt_is_recorded_and_forwarded(tmp_path: Path) -> None:
+    writer, path = await _writer(tmp_path)
+    inner = _FakeProvider()
+    provider = TracingProvider(inner, writer)
+
+    await provider.chat([], [], EventBus(), "r1", system="CUSTOM SYSTEM")
+    await writer.stop()
+
+    assert inner.calls[0]["system"] == "CUSTOM SYSTEM"
+    assert _records(path)[0]["data"]["system"] == "CUSTOM SYSTEM"
+
+
+# include_payload=False 时只记 system 长度，不落 prompt 原文
+async def test_system_prompt_without_payload_records_length_only(tmp_path: Path) -> None:
+    writer, path = await _writer(tmp_path)
+    provider = TracingProvider(_FakeProvider(), writer, include_payload=False)
+
+    await provider.chat([], [], EventBus(), "r1", system="CUSTOM SYSTEM")
+    await writer.stop()
+
+    call = _records(path)[0]
+    assert call["data"]["system_chars"] == len("CUSTOM SYSTEM")
+    assert "CUSTOM SYSTEM" not in path.read_text(encoding="utf-8")
 
 
 # 不传 step 时默认 0

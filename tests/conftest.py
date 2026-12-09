@@ -143,6 +143,7 @@ class MockProvider:
         run_id: str,
         *,
         step: int = 0,
+        system: str | None = None,
     ) -> LlmResponse:
         if self._exc is not None:
             raise self._exc
@@ -162,6 +163,7 @@ class BlockingProvider:
         run_id: str,
         *,
         step: int = 0,
+        system: str | None = None,
     ) -> LlmResponse:
         self.started.set()
         await asyncio.sleep(10)
