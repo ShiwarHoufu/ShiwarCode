@@ -4,6 +4,7 @@ import logging
 import signal
 import sys
 import time
+from collections.abc import Awaitable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -18,10 +19,19 @@ from shiwarcode.core.bus.commands import (
     EventSubscribeResult,
     PingCommand,
     PongResult,
+    SessionCloseCommand,
+    SessionCloseResult,
+    SessionCreateCommand,
+    SessionCreateResult,
+    SessionGetHistoryCommand,
+    SessionGetHistoryResult,
+    SessionSendMessageCommand,
+    SessionSendMessageResult,
 )
 from shiwarcode.core.bus.envelope import (
     CONFIG_ERROR,
     RUN_IN_PROGRESS,
+    SESSION_BUSY,
     EventPushEnvelope,
     RpcError,
 )
@@ -32,6 +42,7 @@ from shiwarcode.core.llm.base import LLMProvider
 from shiwarcode.core.logging_setup import setup_logging
 from shiwarcode.core.runner import AgentRunner
 from shiwarcode.core.runs import events_file, new_run_id
+from shiwarcode.core.session import SESSIONS_DIR, SessionManager, SessionStore
 from shiwarcode.core.trace.record import TraceRecord
 from shiwarcode.core.trace.writer import TraceWriter
 from shiwarcode.core.transport.ipc_broadcaster import IpcEventBroadcaster, matches_topic
@@ -56,7 +67,11 @@ class CoreApp:
         self._bus.subscribe(self._broadcaster.handle)
         # trace 按配置创建，run() 里初始化；在那之前广播照常工作，只是不记时间线
         self._trace: TraceWriter | None = None
-        self._current_run_task: asyncio.Task[None] | None = None
+        # 会话管理器也只在 run() 里创建：它依赖 config / provider / trace
+        self._sessions: SessionManager | None = None
+        # 全局单 run：事件还没有 run 级 scope，并发 run 会在客户端交错
+        self._run_active = False
+        self._running_tasks: set[asyncio.Task[Any]] = set()
 
     # EventBus 订阅者：把内部事件也写进 trace（layer=event）
     async def _trace_event_handler(self, event: BaseModel) -> None:
@@ -91,7 +106,42 @@ class CoreApp:
             received_at=datetime.now(UTC),
         )
 
-    # 启动一次 agent run：立即返回 run_id，真正的执行丢给后台 task
+    # 会话管理器就绪后才能处理会话命令；没启动服务器时直接报错
+    def _require_sessions(self) -> SessionManager:
+        if self._sessions is None:
+            raise RuntimeError("CoreApp.run() has not started yet")
+        return self._sessions
+
+    # 抢占全局唯一的 run 槽位；已有 run 时用调用方指定的错误码拒绝
+    def _reserve_run(self, code: int, message: str) -> None:
+        if self._run_active:
+            raise RpcError(code, message)
+        self._run_active = True
+
+    # 启动任务之前就失败时把槽位还回去
+    def _release_run(self) -> None:
+        if not self._running_tasks:
+            self._run_active = False
+
+    # 把一次会话消息的执行丢进后台 task，并登记到 _running_tasks
+    def _launch(self, run: Awaitable[Any], run_id: str) -> asyncio.Task[Any]:
+        task = asyncio.create_task(self._run_guarded(run, run_id))
+        self._running_tasks.add(task)
+        task.add_done_callback(self._on_run_done)
+        return task
+
+    # run 结束时释放槽位；后台 task 的异常取出来，避免 never retrieved 警告
+    def _on_run_done(self, task: asyncio.Task[Any]) -> None:
+        self._running_tasks.discard(task)
+        if not self._running_tasks:
+            self._run_active = False
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None and not isinstance(exc, RpcError):
+            logger.warning("run task failed: %s", exc)
+
+    # 启动一次 agent run：内部创建 one_shot 会话，立即返回 run_id
     async def _agent_run_handler(
         self, params: dict[str, Any], writer: asyncio.StreamWriter
     ) -> AgentRunResult:
@@ -107,22 +157,67 @@ class CoreApp:
                 "(apply for a key at https://platform.deepseek.com)",
             )
 
-        if self._current_run_task is not None and not self._current_run_task.done():
-            raise RpcError(RUN_IN_PROGRESS, "a run is already in progress")
-
-        run_id = new_run_id()
-        runner = AgentRunner(
-            config, bus=self._bus, provider=self._provider, trace=self._trace
-        )
-        self._current_run_task = asyncio.create_task(self._run_guarded(runner, cmd.goal, run_id))
+        self._reserve_run(RUN_IN_PROGRESS, "a run is already in progress")
+        try:
+            sessions = self._require_sessions()
+            session = await sessions.create(mode="one_shot", title=cmd.goal[:40])
+            run_id = new_run_id()
+            self._launch(
+                sessions.send_message(session.id, cmd.goal, run_id=run_id), run_id
+            )
+        except BaseException:
+            self._release_run()
+            raise
         return AgentRunResult(run_id=run_id)
 
-    # 后台执行一次 run；run 还没开始就崩了的话补发 run.finished，订阅的客户端不会挂死
-    async def _run_guarded(self, runner: AgentRunner, goal: str, run_id: str) -> None:
+    # 创建 chat / one_shot 会话，返回 session_id
+    async def _session_create_handler(
+        self, params: dict[str, Any], writer: asyncio.StreamWriter
+    ) -> SessionCreateResult:
+        cmd = SessionCreateCommand.model_validate(params)
+        session = await self._require_sessions().create(mode=cmd.mode, title=cmd.title)
+        return SessionCreateResult(session_id=session.id, status=session.status)
+
+    # 向会话发消息；整轮 run 结束后才返回 run_id
+    async def _session_send_handler(
+        self, params: dict[str, Any], writer: asyncio.StreamWriter
+    ) -> SessionSendMessageResult:
+        cmd = SessionSendMessageCommand.model_validate(params)
+        self._reserve_run(SESSION_BUSY, "another run is in progress")
+        run_id = new_run_id()
         try:
-            await runner.run(goal, run_id=run_id)
-        except asyncio.CancelledError:
-            raise  # AgentRunner 已经发过 run.finished(cancelled)
+            sessions = self._require_sessions()
+            task = self._launch(
+                sessions.send_message(cmd.session_id, cmd.content, run_id=run_id), run_id
+            )
+        except BaseException:
+            self._release_run()
+            raise
+        await task
+        return SessionSendMessageResult(run_id=run_id)
+
+    # 返回会话的完整 Anthropic messages 历史
+    async def _session_history_handler(
+        self, params: dict[str, Any], writer: asyncio.StreamWriter
+    ) -> SessionGetHistoryResult:
+        cmd = SessionGetHistoryCommand.model_validate(params)
+        messages = await self._require_sessions().get_history(cmd.session_id)
+        return SessionGetHistoryResult(messages=messages)
+
+    # 关闭会话
+    async def _session_close_handler(
+        self, params: dict[str, Any], writer: asyncio.StreamWriter
+    ) -> SessionCloseResult:
+        cmd = SessionCloseCommand.model_validate(params)
+        await self._require_sessions().close(cmd.session_id)
+        return SessionCloseResult(status="closed")
+
+    # 后台执行一次会话消息；崩溃时补发 run.finished，业务错误原样抛给调用方
+    async def _run_guarded(self, run: Awaitable[Any], run_id: str) -> None:
+        try:
+            await run
+        except (asyncio.CancelledError, RpcError):
+            raise
         except Exception:
             logger.exception("run %s crashed before finishing", run_id)
             await self._bus.publish(
@@ -166,13 +261,13 @@ class CoreApp:
             lines.append(EventPushEnvelope(event=event).model_dump_json())
         return lines
 
-    # 停机时取消在跑的 run：AgentRunner 会发 run.finished(cancelled) 并落盘
-    async def _cancel_current_run(self) -> None:
-        task = self._current_run_task
-        if task is None or task.done():
-            return
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+    # 停机时取消所有在跑的 run：AgentRunner 会发 run.finished(cancelled) 并落盘
+    async def _cancel_running(self) -> None:
+        tasks = [task for task in self._running_tasks if not task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     # 启动守护进程
     async def run(self) -> None:
@@ -189,6 +284,15 @@ class CoreApp:
             self._bus.subscribe(self._trace_event_handler)
             self._broadcaster.set_trace(self._trace)  # 广播时也记一条 push
 
+        # 会话管理器：每次 run 现造一个 AgentRunner，共享同一条总线和 trace
+        self._sessions = SessionManager(
+            SessionStore(SESSIONS_DIR),
+            runner_factory=lambda: AgentRunner(
+                config, bus=self._bus, provider=self._provider, trace=self._trace
+            ),
+            bus=self._bus,
+        )
+
         # 创建TCP服务器并注册RPC方法
         server = SocketServer(
             config.host,
@@ -199,6 +303,10 @@ class CoreApp:
         server.register("core.ping", self._ping_handler)
         server.register("agent.run", self._agent_run_handler)
         server.register("event.subscribe", self._subscribe_handler)
+        server.register("session.create", self._session_create_handler)
+        server.register("session.send_message", self._session_send_handler)
+        server.register("session.get_history", self._session_history_handler)
+        server.register("session.close", self._session_close_handler)
 
         addr = await server.start()
         logger.info("shiwar-core %s listening addr=%s", shiwarcode.__version__, addr)
@@ -218,7 +326,7 @@ class CoreApp:
             pass  # Ctrl+C：主任务被 asyncio.run 取消（两个平台通用）
         finally:
             logger.info("shutting down")
-            await self._cancel_current_run()
+            await self._cancel_running()
             await server.stop()
             if self._trace is not None:
                 await self._trace.stop()  # 最后停：前面的收尾事件也记进去

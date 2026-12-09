@@ -20,6 +20,9 @@ class _Collector:
         self.finished = asyncio.Event()
 
     async def handle(self, event: BaseModel) -> None:
+        # 会话事件（session.*）也走这条总线，但这个文件只关心 run 生命周期
+        if event.model_dump()["type"].startswith("session."):
+            return
         self.events.append(event)
         if isinstance(event, RunFinishedEvent):
             self.finished.set()
