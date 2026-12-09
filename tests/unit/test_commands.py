@@ -12,6 +12,14 @@ from shiwarcode.core.bus.commands import (
     EventSubscribeResult,
     PingCommand,
     PongResult,
+    SessionCloseCommand,
+    SessionCloseResult,
+    SessionCreateCommand,
+    SessionCreateResult,
+    SessionGetHistoryCommand,
+    SessionGetHistoryResult,
+    SessionSendMessageCommand,
+    SessionSendMessageResult,
 )
 
 
@@ -111,11 +119,75 @@ def test_event_subscribe_result_defaults() -> None:
     assert EventSubscribeResult.model_validate_json(result.model_dump_json()) == result
 
 
+def test_session_create_command_defaults() -> None:
+    cmd = SessionCreateCommand()
+    assert cmd.type == "session.create"
+    assert cmd.mode == "chat"
+    assert cmd.title == ""
+
+
+def test_session_create_command_roundtrip() -> None:
+    cmd = SessionCreateCommand(mode="one_shot", title="demo")
+    cmd2 = SessionCreateCommand.model_validate_json(cmd.model_dump_json())
+    assert cmd2.mode == "one_shot"
+    assert cmd2.title == "demo"
+
+
+def test_session_create_command_rejects_invalid_mode() -> None:
+    with pytest.raises(ValidationError):
+        SessionCreateCommand(mode="thread")  # type: ignore[arg-type]
+
+
+def test_session_create_result_roundtrip() -> None:
+    result = SessionCreateResult(session_id="sess-1", status="active")
+    assert SessionCreateResult.model_validate_json(result.model_dump_json()) == result
+
+
+def test_session_send_message_command_roundtrip() -> None:
+    cmd = SessionSendMessageCommand(session_id="sess-1", content="hello")
+    cmd2 = SessionSendMessageCommand.model_validate_json(cmd.model_dump_json())
+    assert cmd2.session_id == "sess-1"
+    assert cmd2.content == "hello"
+    assert SessionSendMessageResult(run_id="r1").run_id == "r1"
+
+
+def test_session_send_message_rejects_empty_content() -> None:
+    with pytest.raises(ValidationError):
+        SessionSendMessageCommand(session_id="sess-1", content="")
+
+
+def test_session_get_history_roundtrip() -> None:
+    cmd = SessionGetHistoryCommand(session_id="sess-1")
+    assert SessionGetHistoryCommand.model_validate_json(cmd.model_dump_json()) == cmd
+
+    result = SessionGetHistoryResult(
+        messages=[{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+    )
+    assert SessionGetHistoryResult.model_validate_json(result.model_dump_json()) == result
+
+
+def test_session_close_models() -> None:
+    cmd = SessionCloseCommand(session_id="sess-1")
+    assert SessionCloseCommand.model_validate_json(cmd.model_dump_json()) == cmd
+
+    result = SessionCloseResult(status="closed")
+    assert SessionCloseResult.model_validate_json(result.model_dump_json()) == result
+    with pytest.raises(ValidationError):
+        SessionCloseResult(status="done")  # type: ignore[arg-type]
+
+
 @pytest.mark.parametrize(
     "payload,expected",
     [
         ({"type": "agent.run", "goal": "g"}, AgentRunCommand),
         ({"type": "event.subscribe", "topics": ["run.*"]}, EventSubscribeCommand),
+        ({"type": "session.create", "mode": "chat"}, SessionCreateCommand),
+        (
+            {"type": "session.send_message", "session_id": "s1", "content": "hi"},
+            SessionSendMessageCommand,
+        ),
+        ({"type": "session.get_history", "session_id": "s1"}, SessionGetHistoryCommand),
+        ({"type": "session.close", "session_id": "s1"}, SessionCloseCommand),
     ],
 )
 def test_command_union_dispatches_new_types(
