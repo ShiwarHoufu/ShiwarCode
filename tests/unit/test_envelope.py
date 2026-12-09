@@ -11,6 +11,9 @@ from shiwarcode.core.bus.envelope import (
     METHOD_NOT_FOUND,
     PARSE_ERROR,
     RUN_IN_PROGRESS,
+    SESSION_BUSY,
+    SESSION_CLOSED,
+    SESSION_NOT_FOUND,
     EventPushEnvelope,
     JsonRpcError,
     JsonRpcRequest,
@@ -105,8 +108,9 @@ def test_event_push_envelope_missing_event_raises() -> None:
 
 def test_application_error_codes_are_in_reserved_range() -> None:
     # JSON-RPC 把 -32000 ~ -32099 留给服务端自行定义
-    assert (RUN_IN_PROGRESS, CONFIG_ERROR) == (-32001, -32002)
-    assert all(-32099 <= code <= -32000 for code in (RUN_IN_PROGRESS, CONFIG_ERROR))
+    codes = (RUN_IN_PROGRESS, CONFIG_ERROR, SESSION_NOT_FOUND, SESSION_CLOSED, SESSION_BUSY)
+    assert codes == (-32001, -32002, -32010, -32011, -32012)
+    assert all(-32099 <= code <= -32000 for code in codes)
 
 
 def test_rpc_error_carries_code_and_message() -> None:

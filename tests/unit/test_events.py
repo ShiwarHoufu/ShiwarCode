@@ -12,6 +12,11 @@ from shiwarcode.core.bus.events import (
     LlmUsageEvent,
     RunFinishedEvent,
     RunStartedEvent,
+    SessionClosedEvent,
+    SessionCreatedEvent,
+    SessionMessageReceivedEvent,
+    SessionResumedEvent,
+    SessionWaitingForInputEvent,
     StepFinishedEvent,
     StepStartedEvent,
     ToolCallFailedEvent,
@@ -167,6 +172,17 @@ def test_tool_call_finished_event_round_trips_output() -> None:
             },
             LlmUsageEvent,
         ),
+        ({"type": "session.created", "session_id": "s1", "mode": "chat"}, SessionCreatedEvent),
+        (
+            {"type": "session.message_received", "session_id": "s1", "content": "hi"},
+            SessionMessageReceivedEvent,
+        ),
+        ({"type": "session.resumed", "session_id": "s1"}, SessionResumedEvent),
+        (
+            {"type": "session.waiting_for_input", "session_id": "s1", "last_run_id": "r1"},
+            SessionWaitingForInputEvent,
+        ),
+        ({"type": "session.closed", "session_id": "s1"}, SessionClosedEvent),
     ],
 )
 def test_event_union_dispatches_new_types(

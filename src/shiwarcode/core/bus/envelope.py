@@ -42,6 +42,9 @@ INTERNAL_ERROR = -32603  # 服务器内部错误
 # 应用层错误码：JSON-RPC 把 -32000 ~ -32099 留给服务端自行定义
 RUN_IN_PROGRESS = -32001  # 已有一个 run 在执行
 CONFIG_ERROR = -32002  # 配置缺失或非法（例如没设 API key）
+SESSION_NOT_FOUND = -32010  # session_id 不存在
+SESSION_CLOSED = -32011  # 已关闭的 session 不能再发消息
+SESSION_BUSY = -32012  # 同一 session 或 core 正在执行 run
 
 
 # handler 主动抛出的应用层错误；SocketServer 捕获后原样转成 JSON-RPC 错误响应
