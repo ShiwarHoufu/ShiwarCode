@@ -55,8 +55,9 @@ class SocketClient:
 
     # 发送 JSON-RPC 命令到 core 并等待响应；
     # 响应由 run_event_loop() 读回来，所以它必须已经在跑（一般和 send_command 并发）
+    # timeout 传 None 表示不限时（session.send_message 要等整轮 run 结束）
     async def send_command(
-        self, method: str, params: dict[str, Any], timeout: float = 10.0
+        self, method: str, params: dict[str, Any], timeout: float | None = 10.0
     ) -> dict[str, Any]:
         if self._writer is None:
             raise RuntimeError("not connected — call connect() first")
