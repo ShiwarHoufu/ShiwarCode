@@ -1,5 +1,8 @@
 from pathlib import Path
 
+import pytest
+from pydantic import ValidationError
+
 from shiwarcode.core.session.store import SessionStore
 from shiwarcode.core.tools.builtin.note_save import NoteSaveTool
 
@@ -35,13 +38,13 @@ async def test_note_save_rejects_empty_content(tmp_path: Path) -> None:
     assert store.read_notes("sess-1") == ""
 
 
-# 缺少 content 参数也按空内容处理，不抛异常
+# 缺少 content 参数在参数模型层就被拒绝，不写文件
 async def test_note_save_rejects_missing_content(tmp_path: Path) -> None:
     tool, store = _tool(tmp_path)
 
-    result = await tool.invoke({})
+    with pytest.raises(ValidationError):
+        await tool.invoke({})
 
-    assert result.is_error
     assert store.read_notes("sess-1") == ""
 
 

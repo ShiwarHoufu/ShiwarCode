@@ -2,6 +2,9 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+from pydantic import ValidationError
+
 from shiwarcode.core.task.manager import TaskManager
 from shiwarcode.core.tools.base import ToolResult
 from shiwarcode.core.tools.builtin import (
@@ -61,20 +64,18 @@ async def test_create_with_unknown_dependency_is_an_error(tmp_path: Path) -> Non
     )
 
 
-# blocked_by 不是整数：错误结果
-async def test_create_with_non_integer_dependency_is_an_error(tmp_path: Path) -> None:
-    result = await TaskCreateTool(_manager(tmp_path)).invoke(
-        {"subject": "t", "blocked_by": ["abc"]}
-    )
-    assert result.is_error
-    assert result.error_type == "runtime_error"
+# blocked_by 不是整数：参数模型直接拒绝
+async def test_create_with_non_integer_dependency_is_rejected(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError):
+        await TaskCreateTool(_manager(tmp_path)).invoke(
+            {"subject": "t", "blocked_by": ["abc"]}
+        )
 
 
-# 缺必填参数（invoke_tool 会先拦下来，这里兜底）：错误结果
-async def test_create_without_subject_is_an_error(tmp_path: Path) -> None:
-    result = await TaskCreateTool(_manager(tmp_path)).invoke({})
-    assert result.is_error
-    assert result.error_type == "runtime_error"
+# 缺必填参数：参数模型直接拒绝（invoke_tool 会在更早的地方拦下）
+async def test_create_without_subject_is_rejected(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError):
+        await TaskCreateTool(_manager(tmp_path)).invoke({})
 
 
 def test_create_schema() -> None:
@@ -96,14 +97,12 @@ async def test_update_status_returns_the_updated_task(tmp_path: Path) -> None:
     assert manager.get(1).status == "in_progress"
 
 
-# 非法状态：错误结果
-async def test_update_with_invalid_status_is_an_error(tmp_path: Path) -> None:
+# 非法状态：参数模型直接拒绝，任务保持不变
+async def test_update_with_invalid_status_is_rejected(tmp_path: Path) -> None:
     manager = _manager(tmp_path)
     manager.create("t")
-    result = await TaskUpdateTool(manager).invoke({"task_id": 1, "status": "done"})
-    assert result == ToolResult(
-        content="invalid status: 'done'", is_error=True, error_type="runtime_error"
-    )
+    with pytest.raises(ValidationError):
+        await TaskUpdateTool(manager).invoke({"task_id": 1, "status": "done"})
     assert manager.get(1).status == "pending"
 
 
@@ -115,10 +114,10 @@ async def test_update_unknown_task_is_an_error(tmp_path: Path) -> None:
     )
 
 
-# task_id 不是整数：错误结果
-async def test_update_with_non_integer_task_id_is_an_error(tmp_path: Path) -> None:
-    result = await TaskUpdateTool(_manager(tmp_path)).invoke({"task_id": "abc"})
-    assert result.is_error
+# task_id 不是整数：参数模型直接拒绝
+async def test_update_with_non_integer_task_id_is_rejected(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError):
+        await TaskUpdateTool(_manager(tmp_path)).invoke({"task_id": "abc"})
 
 
 # 标记完成：其它任务对它的依赖被清掉

@@ -1,10 +1,17 @@
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict
+
 from shiwarcode.core.task.manager import TaskManager
 from shiwarcode.core.tools.base import BaseTool, ToolResult
 
 
+class TaskListParams(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+
 class TaskListTool(BaseTool):
+    params_model = TaskListParams
     name = "task_list"
     description = (
         "List all tasks with their current status and blocking dependencies. "
@@ -18,4 +25,5 @@ class TaskListTool(BaseTool):
 
     # 返回格式化的任务列表摘要
     async def invoke(self, params: dict[str, Any]) -> ToolResult:
+        _ = TaskListParams.model_validate(params)
         return ToolResult(content=self._manager.format_list())

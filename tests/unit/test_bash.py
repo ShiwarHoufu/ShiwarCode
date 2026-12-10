@@ -6,14 +6,13 @@ import time
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from shiwarcode.core.tools.base import ToolResult
 from shiwarcode.core.tools.builtin.bash import (
-    _DEFAULT_TIMEOUT,
     _MAX_OUTPUT_BYTES,
     _MAX_TIMEOUT,
     BashTool,
-    _parse_timeout,
 )
 
 
@@ -151,31 +150,10 @@ def test_outer_timeout_is_longer_than_the_tool_limit() -> None:
     assert BashTool.timeout > _MAX_TIMEOUT
 
 
-# timeout 参数：缺省 60，夹到 [1, 120]
-@pytest.mark.parametrize(
-    "raw,expected",
-    [
-        (None, _DEFAULT_TIMEOUT),
-        ("", _DEFAULT_TIMEOUT),
-        (5, 5),
-        ("5", 5),
-        (999, _MAX_TIMEOUT),
-        (0, 1),
-        (-3, 1),
-    ],
-)
-def test_parse_timeout(raw: object, expected: int) -> None:
-    assert _parse_timeout(raw) == expected
+# 超过上限的 timeout 不再被夹住，而是由参数模型直接拒绝
+async def test_timeout_above_the_limit_is_rejected(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError):
+        await BashTool(tmp_path).invoke({"command": "echo ok", "timeout": 999})
 
-
-# timeout 不是整数：ValueError，由 invoke_tool 转成错误结果
-def test_parse_timeout_rejects_non_integers() -> None:
-    with pytest.raises(ValueError):
-        _parse_timeout("soon")
-
-
-# 超过上限的 timeout 被夹到 120：命令正常结束时不会等 999 秒
-async def test_timeout_above_the_limit_does_not_break_a_fast_command(tmp_path: Path) -> None:
-    command = _python("-c", "print('ok')")
-    result = await BashTool(tmp_path).invoke({"command": command, "timeout": 999})
-    assert _norm(result.content) == "ok\n"
+    with pytest.raises(ValidationError):
+        await BashTool(tmp_path).invoke({"command": "echo ok", "timeout": 0})

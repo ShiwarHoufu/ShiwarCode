@@ -14,7 +14,13 @@ RunFailureReason = Literal[
     "internal_error",  # run 还没开始就崩了（守护进程兜底发的 run.finished）
 ]
 # 工具调用失败的分类
-ToolErrorType = Literal["runtime_error", "timeout", "schema_error"]
+ToolErrorType = Literal[
+    "runtime_error",
+    "timeout",
+    "schema_error",
+    "permission_denied",
+    "rate_limited",
+]
 
 
 # 事件时间戳的默认值：当前 UTC 时间
@@ -85,6 +91,8 @@ class ToolCallFailedEvent(BaseModel):
     error_type: ToolErrorType
     error_message: str
     elapsed_ms: int
+    # 最终失败发生在第几次尝试：1=首次，2=第一次重试，3=第二次重试
+    attempt: int = 1
     ts: datetime = Field(default_factory=_now)
 
 

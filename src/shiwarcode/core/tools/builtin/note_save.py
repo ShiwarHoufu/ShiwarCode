@@ -1,10 +1,18 @@
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict
+
 from shiwarcode.core.session.store import SessionStore
 from shiwarcode.core.tools.base import BaseTool, ToolResult
 
 
+class NoteSaveParams(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    content: str
+
+
 class NoteSaveTool(BaseTool):
+    params_model = NoteSaveParams
     name = "note_save"
     description = (
         "Save a concise, durable fact or decision to this session's notes. "
@@ -29,7 +37,7 @@ class NoteSaveTool(BaseTool):
 
     # 将非空 content 追加到 notes.md；空内容返回错误且不落盘
     async def invoke(self, params: dict[str, Any]) -> ToolResult:
-        content = str(params.get("content", "")).strip()
+        content = NoteSaveParams.model_validate(params).content.strip()
         if not content:
             return ToolResult(
                 content="content must not be empty",

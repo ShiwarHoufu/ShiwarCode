@@ -4,6 +4,8 @@ import sys
 from pathlib import Path
 from typing import Any, cast
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from shiwarcode.core.tools.base import BaseTool, ToolResult
 
 _MAX_OUTPUT_BYTES = 64 * 1024  # 64 KB
@@ -13,11 +15,10 @@ _KILL_GRACE = 2.0  # 超时后等子进程收尾的最长时间
 _SHELL = "cmd.exe" if sys.platform == "win32" else "sh"
 
 
-# timeout 缺省 60s，夹到 [1, 120]；不是整数时抛 ValueError
-def _parse_timeout(raw: object) -> int:
-    if raw is None or raw == "":
-        return _DEFAULT_TIMEOUT
-    return min(max(int(str(raw)), 1), _MAX_TIMEOUT)
+class BashParams(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    command: str
+    timeout: int = Field(default=_DEFAULT_TIMEOUT, ge=1, le=_MAX_TIMEOUT)
 
 
 # 优先按 UTF-8 解码；cmd.exe 和子进程的输出可能是本机代码页（中文 Windows 上是 GBK），退回它
@@ -41,6 +42,7 @@ def _release(proc: asyncio.subprocess.Process) -> None:
 
 
 class BashTool(BaseTool):
+    params_model = BashParams
     name = "bash"
     description = (
         "Execute a shell command in the workspace directory and return its output "
@@ -75,8 +77,9 @@ class BashTool(BaseTool):
 
     # 在子进程里执行 shell 命令，合并 stdout/stderr；超时或非零退出码时返回错误结果
     async def invoke(self, params: dict[str, Any]) -> ToolResult:
-        command = str(params["command"])
-        timeout = _parse_timeout(params.get("timeout"))
+        p = BashParams.model_validate(params)
+        command = p.command
+        timeout = p.timeout
 
         proc = await asyncio.create_subprocess_shell(
             command,

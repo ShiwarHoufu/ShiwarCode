@@ -171,6 +171,7 @@ async def test_unknown_tool_fails_with_runtime_error() -> None:
     )
     assert _names(events) == ["ToolCallStartedEvent", "ToolCallFailedEvent"]
     assert events[1].error_type == "runtime_error"
+    assert events[1].attempt == 1
 
 
 async def test_missing_required_parameter_fails_with_schema_error() -> None:

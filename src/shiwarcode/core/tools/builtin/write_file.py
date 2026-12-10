@@ -1,13 +1,22 @@
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict
+
 from shiwarcode.core.tools.base import BaseTool, ToolResult
 from shiwarcode.core.tools.workspace import resolve_in_workspace
 
 _MAX_BYTES = 1 * 1024 * 1024  # 1 MB
 
 
+class WriteFileParams(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    path: str
+    content: str
+
+
 class WriteFileTool(BaseTool):
+    params_model = WriteFileParams
     name = "write_file"
     description = (
         "Write text content to a file, creating it (and any parent directories) if it "
@@ -36,8 +45,9 @@ class WriteFileTool(BaseTool):
 
     # 写入文件内容；超 1MB 拒绝（不落盘）；工作目录之外一律拒绝；自动创建父目录
     async def invoke(self, params: dict[str, Any]) -> ToolResult:
-        path_str = str(params["path"])
-        content = str(params["content"])
+        p = WriteFileParams.model_validate(params)
+        path_str = p.path
+        content = p.content
         path = resolve_in_workspace(self._root, path_str)
 
         encoded = content.encode("utf-8")

@@ -1,11 +1,21 @@
 import json
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from shiwarcode.core.task.manager import TaskManager
 from shiwarcode.core.tools.base import BaseTool, ToolResult
 
 
+class TaskCreateParams(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    subject: str
+    description: str = ""
+    blocked_by: list[int] = Field(default_factory=list)
+
+
 class TaskCreateTool(BaseTool):
+    params_model = TaskCreateParams
     name = "task_create"
     description = (
         "Create a new task to track a unit of work. "
@@ -36,15 +46,11 @@ class TaskCreateTool(BaseTool):
     def __init__(self, task_manager: TaskManager) -> None:
         self._manager = task_manager
 
-    # 创建任务并返回 JSON 字符串；参数不是整数或依赖不存在时返回错误结果
+    # 创建任务并返回 JSON 字符串；依赖不存在时返回错误结果
     async def invoke(self, params: dict[str, Any]) -> ToolResult:
+        p = TaskCreateParams.model_validate(params)
         try:
-            raw_blocked: list[Any] = list(params.get("blocked_by") or [])
-            task = self._manager.create(
-                str(params["subject"]),
-                str(params.get("description") or ""),
-                [int(str(x)) for x in raw_blocked],
-            )
-        except (KeyError, TypeError, ValueError) as exc:
+            task = self._manager.create(p.subject, p.description, p.blocked_by)
+        except ValueError as exc:
             return ToolResult(content=str(exc), is_error=True, error_type="runtime_error")
         return ToolResult(content=json.dumps(task.to_dict(), ensure_ascii=False))

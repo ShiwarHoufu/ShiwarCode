@@ -1,8 +1,9 @@
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
-from shiwarcode.core.tools.builtin.list_dir import _MAX_DEPTH, _MAX_ENTRIES, ListDirTool
+from shiwarcode.core.tools.builtin.list_dir import _MAX_ENTRIES, ListDirTool
 
 
 # 建一个目录并往里写空文件
@@ -56,24 +57,13 @@ async def test_default_depth_is_two(tmp_path: Path) -> None:
     assert result.content == "./\n└── a/\n    ├── b/\n    └── mid.txt"
 
 
-# 超过上限的 max_depth 被夹到 _MAX_DEPTH，而不是直接报错
-async def test_depth_above_the_limit_is_clamped(tmp_path: Path) -> None:
-    deep = tmp_path
-    for name in ("a", "b", "c", "d", "e"):
-        deep = deep / name
-    _make(deep, "leaf.txt")
-    result = await ListDirTool(tmp_path).invoke({"path": ".", "max_depth": 99})
-    lines = result.content.splitlines()
-    assert len(lines) == _MAX_DEPTH + 1  # 根行 + 每层一个条目，e/ 和 leaf.txt 看不到
-    assert lines[-1].strip() == "└── d/"
-
-
-# max_depth 小于 1 时夹到 1（0 不表示"只输出根行"）
-async def test_depth_below_one_is_clamped(tmp_path: Path) -> None:
-    _make(tmp_path / "a", "c.txt")
+# 超出 [1, 4] 的 max_depth 由参数模型直接拒绝，不再静默夹取
+async def test_depth_out_of_range_is_rejected(tmp_path: Path) -> None:
     _make(tmp_path, "top.txt")
-    result = await ListDirTool(tmp_path).invoke({"path": ".", "max_depth": 0})
-    assert result.content == "./\n├── a/\n└── top.txt"
+    with pytest.raises(ValidationError):
+        await ListDirTool(tmp_path).invoke({"path": ".", "max_depth": 99})
+    with pytest.raises(ValidationError):
+        await ListDirTool(tmp_path).invoke({"path": ".", "max_depth": 0})
 
 
 # 条目截断：只列前 _MAX_ENTRIES 个，并且只出现一次截断标记

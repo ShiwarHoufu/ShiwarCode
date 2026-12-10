@@ -1,13 +1,21 @@
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict
+
 from shiwarcode.core.tools.base import BaseTool, ToolResult
 from shiwarcode.core.tools.workspace import resolve_in_workspace
 
 _MAX_BYTES = 512 * 1024  # 512 KB
 
 
+class ReadFileParams(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    path: str
+
+
 class ReadFileTool(BaseTool):
+    params_model = ReadFileParams
     name = "read_file"
     description = (
         "Read the text content of a file. "
@@ -31,7 +39,7 @@ class ReadFileTool(BaseTool):
 
     # 读取文件内容；超 512KB 截断；工作目录之外的文件一律拒绝
     async def invoke(self, params: dict[str, Any]) -> ToolResult:
-        path_str = str(params["path"])
+        path_str = ReadFileParams.model_validate(params).path
         path = resolve_in_workspace(self._root, path_str)
 
         raw = path.read_bytes()  # 文件不存在时抛 FileNotFoundError

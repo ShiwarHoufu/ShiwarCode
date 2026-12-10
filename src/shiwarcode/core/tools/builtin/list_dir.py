@@ -1,6 +1,8 @@
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from shiwarcode.core.tools.base import BaseTool, ToolResult
 from shiwarcode.core.tools.workspace import resolve_in_workspace
 
@@ -9,7 +11,14 @@ _MAX_ENTRIES = 200
 _DEFAULT_DEPTH = 2
 
 
+class ListDirParams(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    path: str = "."
+    max_depth: int = Field(default=_DEFAULT_DEPTH, ge=1, le=_MAX_DEPTH)
+
+
 class ListDirTool(BaseTool):
+    params_model = ListDirParams
     name = "list_dir"
     description = (
         "List the contents of a directory as a tree. "
@@ -42,8 +51,9 @@ class ListDirTool(BaseTool):
 
     # 以树状格式列出目录内容；深度和条目数有上限，超出时只标一次截断
     async def invoke(self, params: dict[str, Any]) -> ToolResult:
-        path_str = str(params.get("path") or ".")
-        max_depth = self._parse_depth(params.get("max_depth"))
+        p = ListDirParams.model_validate(params)
+        path_str = p.path
+        max_depth = p.max_depth
 
         root = resolve_in_workspace(self._root, path_str)
         if not root.exists():
@@ -77,10 +87,3 @@ class ListDirTool(BaseTool):
 
         _walk(root, 1, "")
         return ToolResult(content="\n".join(lines))
-
-    # max_depth 缺省为 2，夹到 [1, _MAX_DEPTH]；不是整数时抛 ValueError
-    @staticmethod
-    def _parse_depth(raw: object) -> int:
-        if raw is None or raw == "":
-            return _DEFAULT_DEPTH
-        return min(max(int(str(raw)), 1), _MAX_DEPTH)
