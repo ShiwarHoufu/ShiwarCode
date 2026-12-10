@@ -184,18 +184,34 @@ async def test_llm_error_marks_failed_and_still_finishes_the_step() -> None:
     assert _names(events) == ["StepStartedEvent", "StepFinishedEvent"]
 
 
-async def test_unknown_stop_reason_fails_without_running_tools() -> None:
-    # 模型被 max_tokens 截断：tool_calls 里可能有残缺的调用，不能执行
-    response = LlmResponse(stop_reason="max_tokens", tool_calls=[_tc()])
+async def test_max_tokens_adds_error_results_for_truncated_tool_calls() -> None:
+    # 模型被 max_tokens 截断：工具参数可能不完整，不能执行；
+    # 但 assistant 的 tool_use 必须有对应 tool_result，避免下一轮出现孤儿块
+    content = [
+        {"type": "tool_use", "id": "t1", "name": "echo", "input": {"msg": "hi"}},
+        {"type": "tool_use", "id": "t2", "name": "echo", "input": {"msg": "ho"}},
+    ]
+    response = LlmResponse(
+        stop_reason="max_tokens",
+        content=content,
+        tool_calls=[_tc(uid="t1"), _tc(uid="t2")],
+    )
     provider = _MockProvider([response])
     loop, bus = _make_loop(provider, _registry(_EchoTool()))
     events = _events(bus)
     ctx = _ctx()
     await loop.run(ctx)
+
     assert ctx.status == "failed"
     assert ctx.reason == "unexpected_stop_reason"
-    assert len(provider.calls) == 1
-    assert _names(events) == ["StepStartedEvent", "StepFinishedEvent"]
+    assert len(provider.calls) == 1  # 截断后不再继续调用 LLM
+    assert _names(events) == ["StepStartedEvent", "StepFinishedEvent"]  # 工具没有执行
+
+    assert ctx.messages[1] == {"role": "assistant", "content": content}
+    results = ctx.messages[2]["content"]
+    assert [r["tool_use_id"] for r in results] == ["t1", "t2"]
+    assert all(r["is_error"] is True for r in results)
+    assert all("output token limit" in r["content"] for r in results)
 
 
 async def test_tool_failure_does_not_stop_the_loop() -> None:

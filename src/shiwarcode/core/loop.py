@@ -78,6 +78,16 @@ class AgentLoop:
                     session_id=self._session_id,
                 )
                 context.add_tool_result(tool_call.id, result.content, is_error=result.is_error)
+        elif response.stop_reason == "max_tokens" and response.tool_calls:
+            # 输出被 token 上限截断：工具参数可能不完整，不能执行。
+            # 但 assistant 消息里已经带了 tool_use，必须补 tool_result 保持配对。
+            for tool_call in response.tool_calls:
+                context.add_tool_result(
+                    tool_call.id,
+                    "Error: output token limit reached before this tool call could be "
+                    "completed. Please break the task into smaller steps and try again.",
+                    is_error=True,
+                )
 
         # 终止判断：end_turn 优先于 max_steps
         if response.stop_reason == "end_turn":
