@@ -147,6 +147,147 @@ class ToolCallBlock(Widget):
         self.add_class("expanded")
 
 
+class PermissionBlock(Static):
+    """日志流里的审批摘要：等待时提问，决策后收缩成一行结果。"""
+
+    _LABEL_MAP: dict[str, str] = {
+        "allow_once": "allowed (once)",
+        "always_allow": "always allowed",
+        "deny_once": "denied",
+        "always_deny": "always denied",
+        "timeout": "timed out",
+    }
+
+    # 初始化审批块：记录工具 ID、名称和参数摘要
+    def __init__(self, tool_use_id: str, tool_name: str, param_preview: str) -> None:
+        self._tool_use_id = tool_use_id
+        self._tool_name = tool_name
+        self._param_preview = param_preview
+        self._resolved = False
+        super().__init__(self._pending_text(), classes="log-line")
+
+    # 生成等待审批时的文本
+    def _pending_text(self) -> Text:
+        text = Text()
+        text.append("? permission", style="bold red")
+        text.append("  ")
+        text.append(self._tool_name, style="bold")
+        if self._param_preview:
+            text.append(f"  {self._param_preview}", style="dim")
+        return text
+
+    # 决策后换成一行摘要；同一个块只 resolve 一次
+    def resolve(self, decision: str) -> None:
+        if self._resolved:
+            return
+        self._resolved = True
+        if decision == "timeout":
+            icon, style = "⏱", "yellow"
+        elif decision in ("allow_once", "always_allow"):
+            icon, style = "✓", "bold green"
+        else:
+            icon, style = "✗", "bold red"
+
+        text = Text()
+        text.append(icon, style=style)
+        text.append(" permission  ")
+        text.append(self._tool_name, style="bold")
+        if self._param_preview:
+            text.append(f"  {self._param_preview}", style="dim")
+        text.append(f"  {self._LABEL_MAP.get(decision, decision)}", style="dim")
+        self.update(text)
+
+
+class PermissionSelect(Static):
+    """内联权限选择控件：挂在输入框上方，键盘焦点直达。"""
+
+    can_focus = True
+
+    DEFAULT_CSS = """
+    PermissionSelect {
+        height: auto;
+        padding: 0 2;
+        margin-bottom: 1;
+    }
+    """
+
+    _CHOICES: tuple[tuple[str, str, str], ...] = (
+        ("allow_once", "Allow once", "y / 1"),
+        ("always_allow", "Always allow", "a / 2"),
+        ("deny_once", "Deny", "n / 3"),
+        ("always_deny", "Always deny", "d / 4"),
+    )
+    _KEY_MAP: dict[str, str] = {
+        "y": "allow_once",
+        "1": "allow_once",
+        "a": "always_allow",
+        "2": "always_allow",
+        "n": "deny_once",
+        "3": "deny_once",
+        "d": "always_deny",
+        "4": "always_deny",
+    }
+
+    # 用户作出决定时发布，携带工具 ID 和决策字符串
+    class Decided(Message):
+        def __init__(
+            self, widget: "PermissionSelect", tool_use_id: str, decision: str
+        ) -> None:
+            self.widget = widget
+            self.tool_use_id = tool_use_id
+            self.decision = decision
+            super().__init__()
+
+    # 初始化控件，存储工具 ID（用于 IPC 回复）
+    def __init__(self, tool_use_id: str) -> None:
+        super().__init__("")
+        self._tool_use_id = tool_use_id
+        self._cursor = 0
+
+    def on_mount(self) -> None:
+        self.update(self._render_ui())
+        self.focus()
+
+    # 生成带光标高亮的选项列表
+    def _render_ui(self) -> Text:
+        text = Text()
+        for i, (_, label, key_hint) in enumerate(self._CHOICES):
+            if i > 0:
+                text.append("\n")
+            if i == self._cursor:
+                text.append("  ❯ ", style="bold cyan")
+                text.append(label, style="bold cyan")
+            else:
+                text.append(f"    {label}")
+            text.append(f"  {key_hint}", style="dim")
+        text.append("\n  ↑↓ navigate   enter confirm", style="dim")
+        return text
+
+    # 方向键导航；快捷键直接选择；enter 确认光标位置
+    def on_key(self, event: events.Key) -> None:
+        key = event.key
+        if key in ("up", "k"):
+            event.stop()
+            self._cursor = (self._cursor - 1) % len(self._CHOICES)
+            self.update(self._render_ui())
+        elif key in ("down", "j"):
+            event.stop()
+            self._cursor = (self._cursor + 1) % len(self._CHOICES)
+            self.update(self._render_ui())
+        elif key == "enter":
+            event.stop()
+            self._pick(self._CHOICES[self._cursor][0])
+        else:
+            decision = self._KEY_MAP.get(key)
+            if decision is not None:
+                event.stop()
+                self._pick(decision)
+
+    # 发布决策消息，由宿主 App 负责 IPC 回复和控件清理
+    def _pick(self, decision: str) -> None:
+        self.post_message(self.Decided(self, self._tool_use_id, decision))
+
+
 class ChatTextArea(TextArea):
     """Enter 提交；Cmd/Shift/Alt+Enter 换行。"""
 

@@ -10,6 +10,8 @@ from shiwarcode.core.bus.events import (
     LlmModelSelectedEvent,
     LlmTokenEvent,
     LlmUsageEvent,
+    PermissionDeniedEvent,
+    PermissionRequestedEvent,
     RunFinishedEvent,
     RunStartedEvent,
     SessionWaitingForInputEvent,
@@ -23,9 +25,12 @@ from shiwarcode.tui.app import ShiwarTuiApp
 from shiwarcode.tui.widgets import (
     ChatTextArea,
     LLMStreamBlock,
+    PermissionBlock,
+    PermissionSelect,
     ToolCallBlock,
     _param_summary,
 )
+from tests.conftest import wait_until
 
 _TOOL = {"run_id": "r1", "tool_use_id": "t1", "tool_name": "read_file"}
 
@@ -401,6 +406,8 @@ async def test_submit_sends_message_and_enters_busy(free_port: int) -> None:
 
         area = _FakeArea()
         await app.on_chat_text_area_submitted(_FakeEvent(area))  # type: ignore[arg-type]
+        # 发送在 worker 里执行，等它把命令发出去
+        await wait_until(lambda: bool(client.commands))
 
         assert app._busy
         assert area.text == ""
@@ -424,6 +431,122 @@ async def test_submit_sends_message_and_enters_busy(free_port: int) -> None:
             SessionWaitingForInputEvent(session_id="sess-1", last_run_id="r1")
         )
         assert not app._busy
+
+
+# ---- 权限审批 UI ----
+
+
+def _permission_request(tool_use_id: str = "t1") -> PermissionRequestedEvent:
+    return PermissionRequestedEvent(
+        run_id="r1",
+        tool_use_id=tool_use_id,
+        tool_name="bash",
+        params={"command": "echo hi"},
+        param_preview="command='echo hi'",
+        session_id="s1",
+    )
+
+
+class _FakePermissionClient:
+    def __init__(self) -> None:
+        self.commands: list[tuple[str, dict[str, Any], float | None]] = []
+
+    async def send_command(
+        self, method: str, params: dict[str, Any], timeout: float | None = 10.0
+    ) -> dict[str, Any]:
+        self.commands.append((method, params, timeout))
+        return {"ok": True}
+
+
+# 审批请求：日志里出现摘要，输入框上方挂选择控件，输入框标题变 permission required
+async def test_permission_request_mounts_block_and_select(free_port: int) -> None:
+    app = ShiwarTuiApp("127.0.0.1", free_port)
+    async with app.run_test():
+        await app._handle_event(_permission_request())
+
+        blocks = list(app.query(PermissionBlock))
+        assert len(blocks) == 1
+        assert "? permission" in _plain(blocks[0].content)
+        assert "bash" in _plain(blocks[0].content)
+        assert len(list(app.query(PermissionSelect))) == 1
+
+        prompt = app.query_one("#prompt", ChatTextArea)
+        assert prompt.disabled
+        assert prompt.border_title == "permission required"
+
+
+# 按 y：发送 permission.respond，卡片收缩，输入框仍保持禁用（run 还在跑）
+async def test_permission_shortcut_sends_response(free_port: int) -> None:
+    app = ShiwarTuiApp("127.0.0.1", free_port)
+    async with app.run_test() as pilot:
+        client = _FakePermissionClient()
+        app._client = client  # type: ignore[assignment]
+        app._session_id = "s1"
+
+        await app._handle_event(_permission_request())
+        await pilot.pause()
+        await pilot.press("y")
+
+        await wait_until(lambda: bool(client.commands))
+        assert client.commands == [
+            (
+                "permission.respond",
+                {
+                    "type": "permission.respond",
+                    "tool_use_id": "t1",
+                    "decision": "allow_once",
+                },
+                10.0,
+            )
+        ]
+        assert list(app.query(PermissionSelect)) == []
+        block = app.query_one(PermissionBlock)
+        assert "allowed (once)" in _plain(block.content)
+        prompt = app.query_one("#prompt", ChatTextArea)
+        assert prompt.disabled
+        assert prompt.border_title == "agent is working..."
+
+
+# 超时 / 断连触发的 denied 事件：卡片收缩，控件移除
+async def test_permission_denied_event_resolves_the_block(free_port: int) -> None:
+    app = ShiwarTuiApp("127.0.0.1", free_port)
+    async with app.run_test():
+        await app._handle_event(_permission_request())
+        await app._handle_event(
+            PermissionDeniedEvent(run_id="r1", tool_use_id="t1", decision="timeout")
+        )
+
+        assert list(app.query(PermissionSelect)) == []
+        block = app.query_one(PermissionBlock)
+        assert "timed out" in _plain(block.content)
+        assert "⏱" in _plain(block.content)
+
+
+# 一轮结束：清掉可能残留的审批控件并恢复输入框
+async def test_waiting_for_input_clears_pending_permission(free_port: int) -> None:
+    app = ShiwarTuiApp("127.0.0.1", free_port)
+    async with app.run_test():
+        await app._handle_event(_permission_request())
+        await app._handle_event(
+            SessionWaitingForInputEvent(session_id="s1", last_run_id="r1")
+        )
+
+        assert list(app.query(PermissionSelect)) == []
+        assert app._pending_permission_blocks == {}
+        prompt = app.query_one("#prompt", ChatTextArea)
+        assert not prompt.disabled
+
+
+# --replay 回放的历史审批只显示只读记录，不弹交互控件
+async def test_replayed_permission_is_not_interactive(free_port: int) -> None:
+    app = ShiwarTuiApp("127.0.0.1", free_port)
+    async with app.run_test():
+        app._replay_run_id = "r1"
+        await app._handle_event(_permission_request())
+
+        assert list(app.query(PermissionSelect)) == []
+        assert list(app.query(PermissionBlock)) == []
+        assert any("(history)" in line for line in _lines(app))
 
 
 # Enter 提交、Shift+Enter 换行；没连上 core 时提交只提示，不清空输入

@@ -14,7 +14,13 @@ from shiwarcode.core.llm.types import LlmResponse
 from shiwarcode.core.llm.types import ToolCallBlock as ToolCall
 from shiwarcode.core.transport.socket_client import SocketClient
 from shiwarcode.tui.app import ShiwarTuiApp
-from shiwarcode.tui.widgets import ChatTextArea, LLMStreamBlock, ToolCallBlock
+from shiwarcode.tui.widgets import (
+    ChatTextArea,
+    LLMStreamBlock,
+    PermissionBlock,
+    PermissionSelect,
+    ToolCallBlock,
+)
 from tests.conftest import MockProvider, end_turn, running_core_app, wait_until
 
 pytestmark = pytest.mark.usefixtures("isolated_env")
@@ -202,3 +208,60 @@ async def test_tui_chat_turn_through_the_input_box(free_port: int, tmp_path: Pat
     assert rows[0]["content"] == "hello"
     assert rows[1]["role"] == "assistant"
     assert "hi there" in json.dumps(rows[1]["content"], ensure_ascii=False)
+
+
+# 真实 core：审批请求弹出内联控件，按 y 放行后工具执行
+async def test_tui_permission_allow(free_port: int, tmp_path: Path) -> None:
+    provider = MockProvider([_tool_use("bash", {"command": "echo hi"}), end_turn("done")])
+    async with running_core_app(provider, port=free_port) as (_app, host, port):
+        tui = ShiwarTuiApp(host, port)
+        async with tui.run_test() as pilot:
+            await wait_until(lambda: "ready" in _status_text(tui))
+            prompt = tui.query_one("#prompt", ChatTextArea)
+            prompt.focus()
+            prompt.text = "use bash"
+            await pilot.press("enter")
+
+            await wait_until(lambda: len(list(tui.query(PermissionSelect))) == 1)
+            await pilot.pause()
+            await pilot.press("y")
+
+            await wait_until(lambda: "■ run  success" in _log_text(tui))
+            await wait_until(lambda: not prompt.disabled)
+
+            blocks = list(tui.query(PermissionBlock))
+            assert len(blocks) == 1
+            assert "allowed (once)" in str(blocks[0].content)
+
+            tool_blocks = list(tui.query(ToolCallBlock))
+            assert len(tool_blocks) == 1
+            summary = str(tool_blocks[0].query_one(".summary", Static).content)
+            assert "hi" in summary
+
+
+# 真实 core：按 n 拒绝，工具不执行，模型拿到 permission_denied 后收尾
+async def test_tui_permission_deny(free_port: int, tmp_path: Path) -> None:
+    provider = MockProvider([_tool_use("bash", {"command": "echo hi"}), end_turn("gave up")])
+    async with running_core_app(provider, port=free_port) as (_app, host, port):
+        tui = ShiwarTuiApp(host, port)
+        async with tui.run_test() as pilot:
+            await wait_until(lambda: "ready" in _status_text(tui))
+            prompt = tui.query_one("#prompt", ChatTextArea)
+            prompt.focus()
+            prompt.text = "use bash"
+            await pilot.press("enter")
+
+            await wait_until(lambda: len(list(tui.query(PermissionSelect))) == 1)
+            await pilot.pause()
+            await pilot.press("n")
+
+            await wait_until(lambda: "■ run  success" in _log_text(tui))
+            await wait_until(lambda: not prompt.disabled)
+
+            block = tui.query_one(PermissionBlock)
+            assert "denied" in str(block.content)
+
+            tool_blocks = list(tui.query(ToolCallBlock))
+            assert len(tool_blocks) == 1
+            summary = str(tool_blocks[0].query_one(".summary", Static).content)
+            assert "Permission denied by user" in summary

@@ -13,6 +13,8 @@ from textual.widgets import Label, Static
 from shiwarcode.core.bus.events import (
     LlmTokenEvent,
     LlmUsageEvent,
+    PermissionDeniedEvent,
+    PermissionRequestedEvent,
     RunFinishedEvent,
     RunStartedEvent,
     SessionClosedEvent,
@@ -24,9 +26,15 @@ from shiwarcode.core.bus.events import (
     ToolCallStartedEvent,
 )
 from shiwarcode.core.transport.socket_client import IpcError, SocketClient
-from shiwarcode.tui.widgets import ChatTextArea, LLMStreamBlock, ToolCallBlock
+from shiwarcode.tui.widgets import (
+    ChatTextArea,
+    LLMStreamBlock,
+    PermissionBlock,
+    PermissionSelect,
+    ToolCallBlock,
+)
 
-_TOPICS = ["session.*", "run.*", "step.*", "tool.*", "llm.*"]
+_TOPICS = ["session.*", "run.*", "step.*", "tool.*", "llm.*", "permission.*"]
 _RECONNECT_DELAY = 2.0
 
 
@@ -56,6 +64,8 @@ class ShiwarTuiApp(App[None]):
         self._client: SocketClient | None = None
         self._current_llm: LLMStreamBlock | None = None
         self._pending_tool_blocks: dict[str, ToolCallBlock] = {}
+        self._pending_permission_blocks: dict[str, PermissionBlock] = {}
+        self._permission_select: PermissionSelect | None = None
         self._session_id: str | None = None
         self._busy = False
 
@@ -144,6 +154,15 @@ class ShiwarTuiApp(App[None]):
             Static(Text.assemble(("> ", "bold"), content), classes="log-line")
         )
         self._update_header("running")
+        # 发送放进 worker：长 RPC 不能阻塞 Textual 的消息泵，否则审批控件的按键收不到
+        self.run_worker(
+            self._do_send_message(content), name="send_message", exclusive=False
+        )
+
+    # 在 worker 里发送消息；出错时恢复输入框
+    async def _do_send_message(self, content: str) -> None:
+        if self._client is None or self._session_id is None:
+            return
         try:
             await self._client.send_command(
                 "session.send_message",
@@ -156,10 +175,91 @@ class ShiwarTuiApp(App[None]):
             )
         except (IpcError, OSError, RuntimeError) as e:
             self._busy = False
-            prompt.disabled = False
-            prompt.border_title = "type a message — Enter to send, Shift+Enter for newline"
+            prompt = self._prompt()
+            if prompt is not None:
+                prompt.disabled = False
+                prompt.border_title = (
+                    "type a message — Enter to send, Shift+Enter for newline"
+                )
             self._update_header("ready")
             await self._append(Static(Text(f"send error: {e}"), classes="log-line"))
+
+    # 收到审批请求：日志里放摘要，输入框上方放可聚焦的选择控件
+    async def _show_permission(self, event: PermissionRequestedEvent) -> None:
+        # 回放历史 run 时不能弹交互控件，只留一行只读记录
+        if self._replay_run_id is not None:
+            line = Text.assemble(
+                ("? permission", "bold red"),
+                "  ",
+                (event.tool_name, "bold"),
+                f"  {event.param_preview}",
+                ("  (history)", "dim"),
+            )
+            await self._append(Static(line, classes="log-line"))
+            return
+
+        block = PermissionBlock(event.tool_use_id, event.tool_name, event.param_preview)
+        self._pending_permission_blocks[event.tool_use_id] = block
+        await self._append(block)
+
+        select = PermissionSelect(event.tool_use_id)
+        self._permission_select = select
+        await self.mount(select, before="#prompt")
+        select.focus()
+        prompt = self._prompt()
+        if prompt is not None:
+            prompt.disabled = True
+            prompt.border_title = "permission required"
+
+    # 移除当前审批选择控件
+    async def _remove_permission_select(self) -> None:
+        select = self._permission_select
+        self._permission_select = None
+        if select is not None:
+            try:
+                await select.remove()
+            except Exception:
+                pass
+
+    # 决策到达：收缩摘要、移除选择控件；run 还在继续，输入框保持禁用
+    async def _resolve_permission(self, tool_use_id: str, decision: str) -> None:
+        block = self._pending_permission_blocks.pop(tool_use_id, None)
+        if block is not None:
+            block.resolve(decision)
+        await self._remove_permission_select()
+        prompt = self._prompt()
+        if prompt is not None:
+            prompt.border_title = "agent is working..."
+
+    # 会话结束 / 断线：把还挂着的审批块标成拒绝并清掉控件
+    async def _clear_permissions(self) -> None:
+        for block in self._pending_permission_blocks.values():
+            block.resolve("deny_once")
+        self._pending_permission_blocks.clear()
+        await self._remove_permission_select()
+
+    # 用户在内联控件上作出选择：发送 IPC 响应并收缩卡片
+    async def on_permission_select_decided(
+        self, message: PermissionSelect.Decided
+    ) -> None:
+        tool_use_id = message.tool_use_id
+        decision = message.decision
+        await self._resolve_permission(tool_use_id, decision)
+        if self._client is None:
+            return
+        try:
+            await self._client.send_command(
+                "permission.respond",
+                {
+                    "type": "permission.respond",
+                    "tool_use_id": tool_use_id,
+                    "decision": decision,
+                },
+            )
+        except (IpcError, OSError, RuntimeError) as e:
+            await self._append(
+                Static(Text(f"permission error: {e}"), classes="log-line")
+            )
 
     # 向日志视图追加一个 widget 并滚动到底部
     async def _append(self, widget: Widget) -> None:
@@ -231,6 +331,7 @@ class ShiwarTuiApp(App[None]):
                 self._session_id = None
                 self._busy = False
                 self._break_llm()  # 断线后收到的第一个 token 另起一块，不接在半句话后面
+                await self._clear_permissions()
                 prompt = self._prompt()
                 if prompt is not None:
                     prompt.disabled = True
@@ -252,9 +353,21 @@ class ShiwarTuiApp(App[None]):
 
         self._break_llm()
 
+        # 审批请求：日志里放摘要，输入框上方放选择控件
+        if isinstance(event, PermissionRequestedEvent):
+            await self._show_permission(event)
+            return
+
+        # 审批被超时 / 断连 / 策略拒绝：收缩对应卡片（用户主动拒绝时卡片已先行处理）
+        if isinstance(event, PermissionDeniedEvent):
+            if self._replay_run_id is None:
+                await self._resolve_permission(event.tool_use_id, event.decision)
+            return
+
         # 一轮结束：解除 busy，重新启用输入框
         if isinstance(event, SessionWaitingForInputEvent):
             self._busy = False
+            await self._clear_permissions()
             prompt = self._prompt()
             if prompt is not None:
                 prompt.disabled = False
@@ -267,6 +380,7 @@ class ShiwarTuiApp(App[None]):
 
         if isinstance(event, SessionClosedEvent):
             self._busy = False
+            await self._clear_permissions()
             prompt = self._prompt()
             if prompt is not None:
                 prompt.disabled = True
