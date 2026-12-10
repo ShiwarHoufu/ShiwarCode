@@ -118,6 +118,7 @@ class LlmUsageEvent(BaseModel):
     output_tokens: int
     cache_read_input_tokens: int
     cache_creation_input_tokens: int
+    context_pct: float = 0.0  # 输入 token 占上下文窗口的比例
     ts: datetime = Field(default_factory=_now)
 
 

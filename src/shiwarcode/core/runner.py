@@ -57,6 +57,7 @@ class AgentRunner:
         return DeepSeekProvider(
             self._config.llm_model,
             api_key=key.get_secret_value() if key else None,
+            context_window=self._config.llm_context_window,
         )
 
     # 构建工具注册表：四个执行工具都以当前工作目录为根，四个任务工具共享同一个 TaskManager

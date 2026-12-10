@@ -31,6 +31,7 @@ def test_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.log_format == "text"
     assert s.max_steps == 20
     assert s.llm_model == "deepseek-flash"
+    assert s.llm_context_window == 128_000
     assert s.deepseek_api_key is None
     assert s.trace_enabled is True
     assert s.trace_file == "~/.shiwar/traces/core.jsonl"
@@ -154,6 +155,25 @@ def test_llm_settings_from_toml(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
 @pytest.mark.parametrize("value", ["0", "-1", "abc"])
 def test_invalid_max_steps_raises(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
     monkeypatch.setenv("SHIWAR_MAX_STEPS", value)
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_llm_context_window_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_LLM_CONTEXT_WINDOW", "64000")
+    assert Settings().llm_context_window == 64_000
+
+
+def test_llm_context_window_from_toml(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    use_toml(monkeypatch, tmp_path / "config.toml", "llm_context_window = 32000\n")
+    assert Settings().llm_context_window == 32_000
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "999", "abc"])
+def test_invalid_llm_context_window_raises(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("SHIWAR_LLM_CONTEXT_WINDOW", value)
     with pytest.raises(ValidationError):
         Settings()
 

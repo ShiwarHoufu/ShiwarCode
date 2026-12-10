@@ -13,7 +13,14 @@ _MAX_TOKENS = 8192  # DeepSeek 非思考模式的默认值
 
 class DeepSeekProvider:
     # 初始化 DeepSeek 客户端；client 可在测试时注入以跳过 API key 检查
-    def __init__(self, model: str, api_key: str | None = None, *, client: Any = None) -> None:
+    def __init__(
+        self,
+        model: str,
+        api_key: str | None = None,
+        *,
+        client: Any = None,
+        context_window: int = 128_000,
+    ) -> None:
         if client is None:
             if not api_key:
                 raise RuntimeError(
@@ -25,7 +32,10 @@ class DeepSeekProvider:
             )
         else:
             self._client = client
+        if context_window <= 0:
+            raise ValueError("context_window must be positive")
         self._model = model
+        self._context_window = context_window
 
     # 流式调用 DeepSeek，逐 token 发布事件并返回完整响应
     async def chat(
@@ -61,6 +71,9 @@ class DeepSeekProvider:
         usage = final.usage
         cache_read: int = getattr(usage, "cache_read_input_tokens", 0) or 0
         cache_create: int = getattr(usage, "cache_creation_input_tokens", 0) or 0
+        # 总输入 = 常规输入 + 缓存读 + 缓存写；含缓存是保守估计，宁可早一点触发压缩
+        total_input = usage.input_tokens + cache_read + cache_create
+        context_pct = total_input / self._context_window
         await bus.publish(
             LlmUsageEvent(
                 run_id=run_id,
@@ -68,6 +81,7 @@ class DeepSeekProvider:
                 output_tokens=usage.output_tokens,
                 cache_read_input_tokens=cache_read,
                 cache_creation_input_tokens=cache_create,
+                context_pct=context_pct,
             )
         )
 
@@ -91,5 +105,6 @@ class DeepSeekProvider:
                 output_tokens=usage.output_tokens,
                 cache_read_input_tokens=cache_read,
                 cache_creation_input_tokens=cache_create,
+                context_pct=context_pct,
             ),
         )

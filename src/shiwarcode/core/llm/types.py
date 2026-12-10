@@ -9,6 +9,7 @@ class UsageStats:
     output_tokens: int
     cache_read_input_tokens: int = 0
     cache_creation_input_tokens: int = 0
+    context_pct: float = 0.0  # 本次调用占用上下文窗口的比例（0~1）
 
 
 # 模型请求的一次工具调用

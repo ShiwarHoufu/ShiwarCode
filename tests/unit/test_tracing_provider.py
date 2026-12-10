@@ -101,6 +101,7 @@ async def test_payload_includes_the_full_content(tmp_path: Path) -> None:
         "output_tokens": 5,
         "cache_read_input_tokens": 0,
         "cache_creation_input_tokens": 0,
+        "context_pct": 0.0,
     }
     assert isinstance(response["data"]["latency_ms"], int)
     assert response["data"]["latency_ms"] >= 0
@@ -125,6 +126,7 @@ async def test_without_payload_only_summaries_are_recorded(tmp_path: Path) -> No
             "output_tokens": 5,
             "cache_read_input_tokens": 0,
             "cache_creation_input_tokens": 0,
+            "context_pct": 0.0,
         },
         "latency_ms": response["data"]["latency_ms"],
     }

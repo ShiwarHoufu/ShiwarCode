@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     max_steps: int = Field(default=20, ge=1)  # 单次 run 最多循环多少步
     llm_model: str = "deepseek-flash"  # DeepSeek 模型名，也可用 deepseek-v4-pro
     deepseek_api_key: SecretStr | None = None  # 不设则无法调用 LLM，provider 构造时会报错
+    # 模型上下文窗口大小，用于把 usage 换算成上下文占用率（context_pct）
+    llm_context_window: int = Field(default=128_000, ge=1_000)
 
     # ---- trace（系统级统一时间线，调试用）----
     trace_enabled: bool = True
