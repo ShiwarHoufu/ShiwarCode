@@ -1,5 +1,6 @@
 from typing import Any
 
+from rich.markdown import Markdown
 from rich.text import Text
 from textual.containers import VerticalScroll
 from textual.widgets import Label, Static
@@ -11,13 +12,20 @@ from shiwarcode.core.bus.events import (
     LlmUsageEvent,
     RunFinishedEvent,
     RunStartedEvent,
+    SessionWaitingForInputEvent,
     StepFinishedEvent,
     StepStartedEvent,
     ToolCallFailedEvent,
     ToolCallFinishedEvent,
     ToolCallStartedEvent,
 )
-from shiwarcode.tui.app import LLMStreamBlock, ShiwarTuiApp, ToolCallBlock
+from shiwarcode.tui.app import ShiwarTuiApp
+from shiwarcode.tui.widgets import (
+    ChatTextArea,
+    LLMStreamBlock,
+    ToolCallBlock,
+    _param_summary,
+)
 
 _TOOL = {"run_id": "r1", "tool_use_id": "t1", "tool_name": "read_file"}
 
@@ -27,8 +35,10 @@ def _children(app: ShiwarTuiApp) -> list[Any]:
     return list(app.query_one("#log-view", VerticalScroll).children)
 
 
-# widget 上的文本内容；我们传给 Static 的都是 Text，没被当成 Rich 标记解析
+# widget 上的文本内容；流结束后的 LLM 块是 Markdown，其余是没被解析的 Text
 def _plain(content: Any) -> str:
+    if isinstance(content, Markdown):
+        return content.markup
     assert isinstance(content, Text)
     return content.plain
 
@@ -54,6 +64,16 @@ def _summary(block: ToolCallBlock) -> str:
 
 def _detail(block: ToolCallBlock) -> str:
     return _plain(block.query_one(".detail", Static).content)
+
+
+# 工具参数摘要优先展示关键字段，取不到再退化成前两个参数
+def test_param_summary_prefers_key_fields() -> None:
+    assert _param_summary("read_file", {"path": "README.md"}) == "path='README.md'"
+    assert _param_summary("bash", {"command": "echo hi", "timeout": 1}) == "command='echo hi'"
+    assert _param_summary("list_dir", {"path": "src", "max_depth": 2}) == "path='src', max_depth=2"
+    assert _param_summary("note_save", {"content": "Python 3.12"}) == "content='Python 3.12'"
+    assert _param_summary("unknown", {"a": 1, "b": 2, "c": 3}) == "a=1, b=2"
+    assert _param_summary("read_file", {}) == ""
 
 
 async def test_app_mounts_status_and_log_view(free_port: int) -> None:
@@ -127,6 +147,24 @@ async def test_a_non_token_event_starts_a_new_stream_block(free_port: int) -> No
         children = _children(app)
         assert [type(c) for c in children] == [LLMStreamBlock, Static, LLMStreamBlock]
         assert _lines(app) == ["first", "  step 1  done", "second"]
+        assert isinstance(children[0].content, Markdown)  # 第一段已经结束并渲染成 Markdown
+        assert isinstance(children[2].content, Text)  # 第二段还在流式累积
+
+
+# 流结束后 finalize 成 Markdown，之后的 token 不再追加
+async def test_stream_block_finalizes_to_markdown(free_port: int) -> None:
+    app = ShiwarTuiApp("127.0.0.1", free_port)
+    async with app.run_test():
+        await app._handle_event(LlmTokenEvent(run_id="r1", token="## Title"))
+        await app._handle_event(StepFinishedEvent(run_id="r1", step=1))
+
+        block = _children(app)[0]
+        assert isinstance(block, LLMStreamBlock)
+        assert isinstance(block.content, Markdown)
+        assert block.content.markup == "## Title"
+
+        block.append_token("more")
+        assert block._text == "## Title"  # type: ignore[attr-defined]
 
 
 # 断线后（_break_llm）再来的 token 同样另起一块
@@ -144,12 +182,15 @@ async def test_markup_like_text_is_not_interpreted(free_port: int) -> None:
     app = ShiwarTuiApp("127.0.0.1", free_port)
     async with app.run_test():
         await app._handle_event(LlmTokenEvent(run_id="r1", token="[bold]not markup[/bold]"))
-        await app._handle_event(RunFinishedEvent(run_id="r1", status="success", steps=1))
 
-        token_line, run_line = _children(app)
+        # 流式阶段用 Text：token 里的 [bold] 不会被当成 Rich 标记
+        token_line = _children(app)[0]
         assert isinstance(token_line.content, Text)
         assert token_line.content.plain == "[bold]not markup[/bold]"
-        assert token_line.content.spans == []  # 没有任何样式：没被当成标记
+        assert token_line.content.spans == []
+
+        await app._handle_event(RunFinishedEvent(run_id="r1", status="success", steps=1))
+        assert isinstance(token_line.content, Markdown)  # 结束后才渲染 Markdown
 
 
 async def test_unknown_events_are_ignored(free_port: int) -> None:
@@ -172,7 +213,7 @@ async def test_tool_block_shows_only_the_summary_before_it_finishes(free_port: i
 
         blocks = _tool_blocks(app)
         assert len(blocks) == 1
-        assert _summary(blocks[0]) == '  ✎ read_file  {"path": "a.txt"}'
+        assert _summary(blocks[0]) == "  ✎ read_file  path='a.txt'"
         assert "expanded" not in blocks[0].classes
 
 
@@ -184,7 +225,7 @@ async def test_tool_block_summary_shows_the_result_and_elapsed(free_port: int) -
         await app._handle_event(ToolCallFinishedEvent(**_TOOL, elapsed_ms=3, output="hello"))
 
         block = _tool_blocks(app)[0]
-        assert _summary(block) == '  ✎ read_file  {"path": "a.txt"}\n  ↳ hello  3ms'
+        assert _summary(block) == "  ✎ read_file  path='a.txt'\n  ↳ hello  3ms"
         assert "expanded" not in block.classes
 
 
@@ -198,6 +239,19 @@ async def test_long_output_is_previewed_with_a_hint(free_port: int) -> None:
         summary = _summary(_tool_blocks(app)[0])
         assert "x" * 50 + "…" in summary
         assert summary.endswith("▸ click to expand")
+
+
+# note_save 成功时摘要显示 remembered，不展示正文
+async def test_note_save_summary_shows_remembered(free_port: int) -> None:
+    app = ShiwarTuiApp("127.0.0.1", free_port)
+    async with app.run_test():
+        note = {**_TOOL, "tool_name": "note_save"}
+        await app._handle_event(
+            ToolCallStartedEvent(**note, params={"content": "Python 3.12"})
+        )
+        await app._handle_event(ToolCallFinishedEvent(**note, elapsed_ms=3, output="saved"))
+
+        assert _summary(_tool_blocks(app)[0]) == "  ✎ remembered  3ms"
 
 
 # 工具失败：错误信息用红色显示
@@ -286,7 +340,7 @@ async def test_result_for_an_unknown_tool_use_id_is_ignored(free_port: int) -> N
             ToolCallFinishedEvent(**{**_TOOL, "tool_use_id": "t2"}, elapsed_ms=1, output="x")
         )
 
-        assert _summary(_tool_blocks(app)[0]) == '  ✎ read_file  {"path": "a.txt"}'
+        assert _summary(_tool_blocks(app)[0]) == "  ✎ read_file  path='a.txt'"
 
 
 # 参数和输出里的 [bold] 之类不会被当成 Rich 标记
@@ -303,7 +357,89 @@ async def test_tool_text_is_not_interpreted_as_markup(free_port: int) -> None:
         await pilot.pause()
 
         assert _summary(block) == (
-            '  ✎ read_file  {"path": "[bold]p[/bold]"}\n  ↳ [red]o[/red]  1ms'
+            "  ✎ read_file  path='[bold]p[/bold]'\n  ↳ [red]o[/red]  1ms"
         )
         assert "[bold]p[/bold]" in _detail(block)
         assert "[red]o[/red]" in _detail(block)
+
+
+# 提交：追加 user 行、清空并禁用输入框、进入 busy，send_message 不限时
+async def test_submit_sends_message_and_enters_busy(free_port: int) -> None:
+    class _FakeArea:
+        def __init__(self) -> None:
+            self.text = "hello"
+            self.disabled = False
+            self.border_title = ""
+
+    class _FakeEvent:
+        def __init__(self, area: _FakeArea) -> None:
+            self.value = area.text
+            self.text_area = area
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.commands: list[tuple[str, dict[str, Any], float | None]] = []
+
+        async def send_command(
+            self, method: str, params: dict[str, Any], timeout: float | None = 10.0
+        ) -> dict[str, Any]:
+            self.commands.append((method, params, timeout))
+            return {"run_id": "r1"}
+
+    app = ShiwarTuiApp("127.0.0.1", free_port)
+    appended: list[Any] = []
+
+    async def fake_append(widget: Any) -> None:
+        appended.append(widget)
+
+    async with app.run_test():
+        app._append = fake_append  # type: ignore[method-assign]
+        app._update_header = lambda state: None  # type: ignore[method-assign]
+        client = _FakeClient()
+        app._client = client  # type: ignore[assignment]
+        app._session_id = "sess-1"
+
+        area = _FakeArea()
+        await app.on_chat_text_area_submitted(_FakeEvent(area))  # type: ignore[arg-type]
+
+        assert app._busy
+        assert area.text == ""
+        assert area.disabled
+        assert "agent is working" in area.border_title
+        assert client.commands == [
+            (
+                "session.send_message",
+                {
+                    "type": "session.send_message",
+                    "session_id": "sess-1",
+                    "content": "hello",
+                },
+                None,
+            )
+        ]
+        assert appended[0].content.plain == "> hello"
+
+        # 一轮结束事件到达后解除 busy
+        await app._handle_event(
+            SessionWaitingForInputEvent(session_id="sess-1", last_run_id="r1")
+        )
+        assert not app._busy
+
+
+# Enter 提交、Shift+Enter 换行；没连上 core 时提交只提示，不清空输入
+async def test_chat_text_area_key_handling(free_port: int) -> None:
+    app = ShiwarTuiApp("127.0.0.1", free_port)
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", ChatTextArea)
+        prompt.disabled = False
+        prompt.focus()
+
+        await pilot.press("shift+enter")
+        assert prompt.text == "\n"
+
+        prompt.text = "hello"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert prompt.text == "hello"
+        assert _lines(app)[-1] == "agent busy or disconnected"

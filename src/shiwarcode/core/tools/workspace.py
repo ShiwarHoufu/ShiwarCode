@@ -6,6 +6,7 @@ from pathlib import Path
 def resolve_in_workspace(root: Path, path_str: str) -> Path:
     base = root.resolve()
     path = (base / path_str).resolve()
+    # 判断 path 是否位于 base 之下
     if not path.is_relative_to(base):
         raise PermissionError(f"path outside the workspace: {path_str}")
     return path

@@ -1,8 +1,10 @@
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
 import pytest
+from rich.markdown import Markdown
 from textual.containers import VerticalScroll
 from textual.widgets import Label, Static
 
@@ -11,16 +13,22 @@ from shiwarcode.core.bus.events import LlmTokenEvent
 from shiwarcode.core.llm.types import LlmResponse
 from shiwarcode.core.llm.types import ToolCallBlock as ToolCall
 from shiwarcode.core.transport.socket_client import SocketClient
-from shiwarcode.tui.app import LLMStreamBlock, ShiwarTuiApp, ToolCallBlock
+from shiwarcode.tui.app import ShiwarTuiApp
+from shiwarcode.tui.widgets import ChatTextArea, LLMStreamBlock, ToolCallBlock
 from tests.conftest import MockProvider, end_turn, running_core_app, wait_until
 
 pytestmark = pytest.mark.usefixtures("isolated_env")
 
 
-# TUI 日志视图里已经挂载的所有文本
+# TUI 日志视图里已经挂载的所有文本；流结束的 LLM 块取 Markdown 原文
 def _log_text(app: ShiwarTuiApp) -> str:
     view = app.query_one("#log-view", VerticalScroll)
-    return "\n".join(str(child.content) for child in view.children if isinstance(child, Static))
+    parts: list[str] = []
+    for child in view.children:
+        if isinstance(child, Static):
+            content = child.content
+            parts.append(content.markup if isinstance(content, Markdown) else str(content))
+    return "\n".join(parts)
 
 
 # 状态栏当前的文字
@@ -100,7 +108,8 @@ async def test_tui_streams_tokens_into_one_block(free_port: int) -> None:
             blocks = [c for c in view.children if isinstance(c, LLMStreamBlock)]
 
     assert len(blocks) == 1
-    assert str(blocks[0].content) == "hello world"
+    # 一轮结束后块已 finalize 成 Markdown，原文保留在 markdown 源里
+    assert blocks[0].content.markup == "hello world"  # type: ignore[attr-defined]
 
 
 # 模型请求调用一次工具的响应
@@ -165,3 +174,31 @@ async def test_tui_reconnects_when_core_restarts(free_port: int) -> None:
 
         async with running_core_app(MockProvider([]), port=free_port):
             await wait_until(lambda: "● connected" in _status_text(tui))
+
+
+# 在输入框里回车发一轮：user 行、token、run 结果、prompt 恢复，thread 落盘
+async def test_tui_chat_turn_through_the_input_box(free_port: int, tmp_path: Path) -> None:
+    provider = MockProvider([end_turn("hi there")])
+    async with running_core_app(provider, port=free_port) as (_app, host, port):
+        tui = ShiwarTuiApp(host, port)
+        async with tui.run_test() as pilot:
+            await wait_until(lambda: "ready" in _status_text(tui))
+            prompt = tui.query_one("#prompt", ChatTextArea)
+            assert not prompt.disabled
+            prompt.focus()
+            prompt.text = "hello"
+
+            await pilot.press("enter")
+
+            await wait_until(lambda: "> hello" in _log_text(tui))
+            await wait_until(lambda: "■ run  success" in _log_text(tui))
+            await wait_until(lambda: not prompt.disabled)
+            session_id = tui._session_id
+
+    assert session_id is not None
+    thread = tmp_path / "sessions" / session_id / "thread.jsonl"
+    rows = [json.loads(line) for line in thread.read_text(encoding="utf-8").splitlines() if line]
+    assert rows[0]["role"] == "user"
+    assert rows[0]["content"] == "hello"
+    assert rows[1]["role"] == "assistant"
+    assert "hi there" in json.dumps(rows[1]["content"], ensure_ascii=False)

@@ -1,5 +1,4 @@
 import asyncio
-import json
 from typing import Any
 
 from pydantic import BaseModel
@@ -7,6 +6,7 @@ from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import VerticalScroll
+from textual.css.query import NoMatches
 from textual.widget import Widget
 from textual.widgets import Label, Static
 
@@ -15,6 +15,8 @@ from shiwarcode.core.bus.events import (
     LlmUsageEvent,
     RunFinishedEvent,
     RunStartedEvent,
+    SessionClosedEvent,
+    SessionWaitingForInputEvent,
     StepFinishedEvent,
     StepStartedEvent,
     ToolCallFailedEvent,
@@ -22,114 +24,17 @@ from shiwarcode.core.bus.events import (
     ToolCallStartedEvent,
 )
 from shiwarcode.core.transport.socket_client import IpcError, SocketClient
+from shiwarcode.tui.widgets import ChatTextArea, LLMStreamBlock, ToolCallBlock
 
-_TOPICS = ["run.*", "step.*", "tool.*", "llm.*"]
+_TOPICS = ["session.*", "run.*", "step.*", "tool.*", "llm.*"]
 _RECONNECT_DELAY = 2.0
-_PARAMS_PREVIEW = 60  # 摘要里参数预览的最大字符数
-_OUTPUT_PREVIEW = 50  # 摘要里结果预览的最大字符数
-
-
-# 超长文本截断成预览，后面加省略号
-def _preview(text: str, limit: int) -> str:
-    return text[:limit] + "…" if len(text) > limit else text
-
-
-# 每行前面缩进四个空格，让多行输出在展开视图里对齐
-def _indent(text: str) -> str:
-    return "\n".join(f"    {line}" for line in text.splitlines())
-
-
-class LLMStreamBlock(Static):
-    """在同一个 Static widget 里累积 LLM 流式 token：每来一个 token 就原地刷新。"""
-
-    DEFAULT_CSS = "LLMStreamBlock { padding: 0 2; }"
-
-    # 初始化为空文本块
-    def __init__(self) -> None:
-        super().__init__(Text(""))
-        self._text = ""
-
-    # 追加一个 token 并刷新显示；用 Text 包一层，token 里的 [bold] 不会被当成 Rich 标记
-    def append_token(self, token: str) -> None:
-        self._text += token
-        self.update(Text(self._text))
-
-
-class ToolCallBlock(Widget):
-    """可折叠的工具调用块：折叠时只显示摘要，点击后换成完整的参数和输出。"""
-
-    DEFAULT_CSS = """
-    ToolCallBlock { height: auto; }
-    ToolCallBlock > .summary { padding: 0 2; }
-    ToolCallBlock > .detail { display: none; padding: 0 4; }
-    ToolCallBlock.expanded > .summary { display: none; }
-    ToolCallBlock.expanded > .detail { display: block; }
-    """
-
-    # 初始化工具调用信息；结果要等 tool.call_finished / call_failed 才回填
-    def __init__(self, tool_name: str, params: dict[str, Any]) -> None:
-        super().__init__()
-        self._tool_name = tool_name
-        self._params_full = json.dumps(params, ensure_ascii=False)
-        self._output = ""
-        self._elapsed_ms = 0
-        self._is_error = False
-        self._finished = False
-
-    def compose(self) -> ComposeResult:
-        yield Static(self._summary(), classes="summary")
-        yield Static(Text(""), classes="detail")
-
-    # 生成摘要文本：工具名 + 参数预览；结束后再加一行结果预览和耗时
-    def _summary(self) -> Text:
-        line = Text.assemble(
-            ("  ✎ ", "yellow"),
-            (self._tool_name, "bold"),
-            "  ",
-            (_preview(self._params_full, _PARAMS_PREVIEW), "dim"),
-        )
-        if self._finished:
-            color = "red" if self._is_error else "dim"
-            hint = "  ▸ click to expand" if len(self._output) > _OUTPUT_PREVIEW else ""
-            line.append("\n  ↳ ")
-            line.append(_preview(self._output, _OUTPUT_PREVIEW), style=color)
-            line.append(f"  {self._elapsed_ms}ms", style="dim")
-            line.append(hint, style="dim")
-        return line
-
-    # 工具调用结束：回填结果并刷新摘要
-    def set_result(self, output: str, elapsed_ms: int, *, is_error: bool = False) -> None:
-        self._output = output
-        self._elapsed_ms = elapsed_ms
-        self._is_error = is_error
-        self._finished = True
-        self.query_one(".summary", Static).update(self._summary())
-
-    # 点击切换展开 / 折叠；还没结束的工具调用不能展开（结果还没回来）
-    def on_click(self) -> None:
-        if not self._finished:
-            return
-        if "expanded" in self.classes:
-            self.remove_class("expanded")
-            return
-        detail = Text()
-        detail.append("  ✎ ", style="yellow")
-        detail.append(self._tool_name, style="bold")
-        detail.append(f"  {self._elapsed_ms}ms\n\n", style="dim")
-        detail.append("params:\n", style="dim")
-        detail.append(f"    {self._params_full}\n\n")
-        detail.append("output:\n", style="dim")
-        detail.append(f"{_indent(self._output) or '    (empty)'}\n\n")
-        detail.append("  ▾ click to collapse", style="dim")
-        self.query_one(".detail", Static).update(detail)
-        self.add_class("expanded")
 
 
 class ShiwarTuiApp(App[None]):
     # ShiwarCode 终端 UI：实时显示 core 的事件流，断线自动重连
 
     TITLE = "ShiwarCode TUI"
-    BINDINGS = [Binding("q", "quit", "Quit")]
+    BINDINGS = [Binding("ctrl+q", "quit", "Quit")]
     CSS = """
     Screen { layout: vertical; }
     #status {
@@ -148,17 +53,113 @@ class ShiwarTuiApp(App[None]):
         self._host = host
         self._port = port
         self._replay_run_id = replay_run_id
+        self._client: SocketClient | None = None
         self._current_llm: LLMStreamBlock | None = None
         self._pending_tool_blocks: dict[str, ToolCallBlock] = {}
+        self._session_id: str | None = None
+        self._busy = False
 
-    # 构建界面：顶部状态栏 + 滚动的日志视图
+    # 构建界面：顶部状态栏 + 滚动的日志视图 + 底部输入框
     def compose(self) -> ComposeResult:
         yield Label("● connecting...", id="status")
         yield VerticalScroll(id="log-view")
+        yield ChatTextArea(id="prompt", show_line_numbers=False)
 
-    # 挂载后启动 socket worker
+    # 挂载后启动 socket worker，输入框先禁用
     def on_mount(self) -> None:
         self.run_worker(self._socket_loop(), exclusive=True, name="socket")
+        prompt = self._prompt()
+        if prompt is not None:
+            prompt.disabled = True
+            prompt.border_title = "connecting..."
+
+    # 安全获取输入框；组件测试里未挂载时返回 None
+    def _prompt(self) -> ChatTextArea | None:
+        try:
+            return self.query_one("#prompt", ChatTextArea)
+        except NoMatches:
+            return None
+
+    # 刷新状态栏：连接状态 + 当前 session + run 状态，状态用颜色区分
+    def _update_header(self, state: str) -> None:
+        try:
+            status = self.query_one("#status", Label)
+        except NoMatches:
+            return
+        session = f"  {self._session_id}" if self._session_id else ""
+        if state == "not_connected":
+            status.update(Text("● not connected — retrying in 2s", style="red"))
+        elif state == "disconnected":
+            status.update(Text("● disconnected — retrying in 2s", style="red"))
+        elif state == "connecting":
+            status.update(
+                Text.assemble(
+                    ("● connected", "green"),
+                    f"  {self._host}:{self._port}  connecting",
+                )
+            )
+        elif state.startswith("error"):
+            status.update(Text(f"● {state}", style="red"))
+        else:
+            color = "green" if state == "ready" else "yellow"
+            status.update(
+                Text.assemble(
+                    ("● connected", "green"),
+                    f"  {self._host}:{self._port}{session}  ",
+                    (state, color),
+                )
+            )
+
+    # 退出前尽力关闭会话；失败也不阻塞退出
+    async def action_quit(self) -> None:
+        client = self._client
+        if client is not None and self._session_id is not None:
+            try:
+                await client.send_command(
+                    "session.close",
+                    {"type": "session.close", "session_id": self._session_id},
+                    timeout=1.0,
+                )
+            except (IpcError, OSError, RuntimeError):
+                pass
+        self.exit()
+
+    # 输入框提交：追加 user 行、进入 busy、把消息发给当前会话
+    async def on_chat_text_area_submitted(self, event: ChatTextArea.Submitted) -> None:
+        content = event.value.strip()
+        if not content:
+            return
+        if self._client is None or self._session_id is None or self._busy:
+            await self._append(
+                Static(Text("agent busy or disconnected"), classes="log-line")
+            )
+            return
+
+        self._busy = True
+        prompt = event.text_area
+        prompt.text = ""
+        prompt.disabled = True
+        prompt.border_title = "agent is working..."
+        await self._append(
+            Static(Text.assemble(("> ", "bold"), content), classes="log-line")
+        )
+        self._update_header("running")
+        try:
+            await self._client.send_command(
+                "session.send_message",
+                {
+                    "type": "session.send_message",
+                    "session_id": self._session_id,
+                    "content": content,
+                },
+                timeout=None,
+            )
+        except (IpcError, OSError, RuntimeError) as e:
+            self._busy = False
+            prompt.disabled = False
+            prompt.border_title = "type a message — Enter to send, Shift+Enter for newline"
+            self._update_header("ready")
+            await self._append(Static(Text(f"send error: {e}"), classes="log-line"))
 
     # 向日志视图追加一个 widget 并滚动到底部
     async def _append(self, widget: Widget) -> None:
@@ -166,8 +167,10 @@ class ShiwarTuiApp(App[None]):
         await log_view.mount(widget)
         log_view.scroll_end(animate=False)
 
-    # 结束当前 LLM 流式块（下一个 token 将开启新块）
+    # 结束当前 LLM 流式块：渲染成 Markdown，下一个 token 另起新块
     def _break_llm(self) -> None:
+        if self._current_llm is not None:
+            self._current_llm.finalize_markdown()
         self._current_llm = None
 
     # 取出并移除某个 tool_use_id 对应的工具块；找不到（对不上或已经回填过）返回 None
@@ -177,20 +180,19 @@ class ShiwarTuiApp(App[None]):
             del self._pending_tool_blocks[tool_use_id]
         return block
 
-    # 管理 SocketClient 的生命周期：连接、订阅、收事件；断了就等 2 秒重连
+    # 管理 SocketClient 的生命周期：连接、订阅、建会话、收事件；断了就等 2 秒重连
     async def _socket_loop(self) -> None:
-        status = self.query_one("#status", Label)
-
         while True:
             client = SocketClient(self._host, self._port)
             try:
                 await client.connect()
             except OSError:
-                status.update("● not connected — retrying in 2s")
+                self._update_header("not_connected")
                 await asyncio.sleep(_RECONNECT_DELAY)
                 continue
 
-            status.update(f"● connected  {self._host}:{self._port}")
+            self._client = client
+            self._update_header("connecting")
             loop_task = asyncio.create_task(client.run_event_loop())
 
             async def on_event(event: BaseModel) -> None:
@@ -203,19 +205,39 @@ class ShiwarTuiApp(App[None]):
                     params["replay_from_run"] = self._replay_run_id
                 await client.send_command("event.subscribe", params)
                 self._replay_run_id = None  # 历史只回放一次，重连时不再重复
+
+                created = await client.send_command(
+                    "session.create", {"type": "session.create", "mode": "chat"}
+                )
+                self._session_id = str(created["session_id"])
+                prompt = self._prompt()
+                if prompt is not None:
+                    prompt.disabled = False
+                    prompt.border_title = (
+                        "type a message — Enter to send, Shift+Enter for newline"
+                    )
+                    prompt.focus()
+                self._update_header("ready")
                 await loop_task
             except IpcError as e:
-                status.update(f"● subscribe failed: {e}")
+                self._update_header(f"error: {e}")
             except OSError:
                 # 订阅期间连接断了或超时（TimeoutError / ConnectionError 都是 OSError）：按断线处理
                 pass
             finally:
                 loop_task.cancel()
                 await asyncio.gather(loop_task, return_exceptions=True)
+                self._client = None
+                self._session_id = None
+                self._busy = False
                 self._break_llm()  # 断线后收到的第一个 token 另起一块，不接在半句话后面
+                prompt = self._prompt()
+                if prompt is not None:
+                    prompt.disabled = True
+                    prompt.border_title = "disconnected, retrying..."
                 await client.close()
 
-            status.update("● disconnected — retrying in 2s")
+            self._update_header("disconnected")
             await asyncio.sleep(_RECONNECT_DELAY)
 
     # 按事件类型往日志视图里追加内容；llm.token 累积在当前流式块里，其它事件各占一行
@@ -229,6 +251,28 @@ class ShiwarTuiApp(App[None]):
             return
 
         self._break_llm()
+
+        # 一轮结束：解除 busy，重新启用输入框
+        if isinstance(event, SessionWaitingForInputEvent):
+            self._busy = False
+            prompt = self._prompt()
+            if prompt is not None:
+                prompt.disabled = False
+                prompt.border_title = (
+                    "type a message — Enter to send, Shift+Enter for newline"
+                )
+                prompt.focus()
+            self._update_header("ready")
+            return
+
+        if isinstance(event, SessionClosedEvent):
+            self._busy = False
+            prompt = self._prompt()
+            if prompt is not None:
+                prompt.disabled = True
+                prompt.border_title = "session closed"
+            self._update_header("disconnected")
+            return
 
         # 每一行都用 Text 拼：Text 不会被当成 Rich 标记解析，token 里出现 [bold] 也不会出问题
         line: Text | None = None
