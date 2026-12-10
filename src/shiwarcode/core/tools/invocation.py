@@ -1,18 +1,23 @@
 import asyncio
 import logging
 import time
-from typing import cast
+from typing import Any, cast
 
 from pydantic import ValidationError
 
 from shiwarcode.core.bus.event_bus import EventBus
 from shiwarcode.core.bus.events import (
+    PermissionDeniedEvent,
+    PermissionGrantedEvent,
+    PermissionRequestedEvent,
     ToolCallFailedEvent,
     ToolCallFinishedEvent,
     ToolCallStartedEvent,
     ToolErrorType,
 )
 from shiwarcode.core.llm.types import ToolCallBlock
+from shiwarcode.core.permissions.manager import PermissionManager
+from shiwarcode.core.permissions.policy import param_preview
 from shiwarcode.core.tools.base import ToolResult
 from shiwarcode.core.tools.errors import RateLimitedError
 from shiwarcode.core.tools.registry import ToolRegistry
@@ -23,6 +28,10 @@ _MAX_EVENT_OUTPUT = 8 * 1024  # 事件里最多带 8K 字符的工具输出
 _MAX_RETRIES = 2  # 最多重试两次，总尝试次数 3
 _RETRY_BASE_S = 2.0  # 指数退避基数；测试里 monkeypatch 成 0
 _RETRYABLE: frozenset[str] = frozenset({"rate_limited"})
+_PERMISSION_DENIED_MESSAGE = (
+    "Permission denied by user. You may not execute this command. "
+    "Try an alternative approach or ask the user what to do."
+)
 
 
 # 截断工具输出，只用于事件和显示；喂给模型的 ToolResult.content 始终是完整的
@@ -40,6 +49,9 @@ async def invoke_tool(
     bus: EventBus,
     run_id: str,
     timeout: float | None = None,
+    *,
+    permission_manager: PermissionManager | None = None,
+    session_id: str = "",
 ) -> ToolResult:
     t0 = time.monotonic()
 
@@ -78,6 +90,59 @@ async def invoke_tool(
                 tool_call,
                 "schema_error",
                 f"missing required parameters: {', '.join(missing)}",
+                elapsed(),
+            )
+
+    # 权限检查在参数校验之后、执行之前；只做一次，重试不会重新弹审批
+    if permission_manager is not None:
+        params = dict(tool_call.input)
+
+        async def emit_request(
+            tool_use_id: str, tool_name: str, raw_params: dict[str, Any], sid: str
+        ) -> None:
+            await bus.publish(
+                PermissionRequestedEvent(
+                    run_id=run_id,
+                    tool_use_id=tool_use_id,
+                    tool_name=tool_name,
+                    params=raw_params,
+                    param_preview=param_preview(tool_name, raw_params),
+                    session_id=sid,
+                )
+            )
+
+        allowed, decision = await permission_manager.check_and_wait(
+            tool_use_id=tool_call.id,
+            tool_name=tool_call.name,
+            params=params,
+            session_id=session_id,
+            event_emitter=emit_request,
+        )
+        if allowed:
+            # 静态策略直接放行不产生事件，避免每次只读工具都刷一条 granted
+            if decision != "auto_allow":
+                await bus.publish(
+                    PermissionGrantedEvent(
+                        run_id=run_id,
+                        tool_use_id=tool_call.id,
+                        decision=decision,
+                    )
+                )
+        else:
+            if decision != "auto_deny":
+                await bus.publish(
+                    PermissionDeniedEvent(
+                        run_id=run_id,
+                        tool_use_id=tool_call.id,
+                        decision=decision,
+                    )
+                )
+            return await _fail(
+                bus,
+                run_id,
+                tool_call,
+                "permission_denied",
+                _PERMISSION_DENIED_MESSAGE,
                 elapsed(),
             )
 

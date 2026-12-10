@@ -5,8 +5,17 @@ import pytest
 from pydantic import BaseModel
 
 from shiwarcode.core.bus.event_bus import EventBus
+from shiwarcode.core.bus.events import (
+    PermissionDeniedEvent,
+    PermissionGrantedEvent,
+    PermissionRequestedEvent,
+    ToolCallFailedEvent,
+)
 from shiwarcode.core.llm.types import ToolCallBlock
+from shiwarcode.core.permissions.manager import PermissionManager
+from shiwarcode.core.permissions.policy import PermissionDecision, ToolPolicy
 from shiwarcode.core.tools.base import BaseTool, ToolResult
+from shiwarcode.core.tools.builtin.bash import BashParams
 from shiwarcode.core.tools.invocation import _MAX_EVENT_OUTPUT, invoke_tool
 from shiwarcode.core.tools.registry import ToolRegistry
 
@@ -90,6 +99,38 @@ class _SleepTool(BaseTool):
         return ToolResult(content="slept")
 
 
+# 成功的空壳工具，用来隔离权限逻辑和真实工具
+class _StubTool(BaseTool):
+    name = "stub"
+    description = "Succeeds without side effects"
+    input_schema = _EMPTY_SCHEMA
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def invoke(self, params: dict[str, Any]) -> ToolResult:
+        self.calls += 1
+        return ToolResult(content="ok")
+
+
+class _ReadFileStub(_StubTool):
+    name = "read_file"
+
+
+class _BashStub(_StubTool):
+    name = "bash"
+
+
+class _ModelBashStub(_BashStub):
+    params_model = BashParams
+
+
+# 一旦被调用就失败的 manager：证明 schema 校验发生在权限检查之前
+class _FailManager(PermissionManager):
+    async def check_and_wait(self, *args: Any, **kwargs: Any) -> tuple[bool, str]:
+        raise AssertionError("permission check should not run")
+
+
 def _tc(name: str, params: dict[str, Any] | None = None, uid: str = "t1") -> ToolCallBlock:
     return ToolCallBlock(id=uid, name=name, input=params or {})
 
@@ -110,6 +151,15 @@ def _registry(*tools: BaseTool) -> ToolRegistry:
     for tool in tools:
         registry.register(tool)
     return registry
+
+
+# 订阅 bus：看到审批请求就按给定决策回复，模拟客户端
+def _auto_respond(bus: EventBus, mgr: PermissionManager, decision: str) -> None:
+    async def handler(event: BaseModel) -> None:
+        if isinstance(event, PermissionRequestedEvent):
+            mgr.respond(event.tool_use_id, decision)
+
+    bus.subscribe(handler)
 
 
 def _names(events: list[BaseModel]) -> list[str]:
@@ -260,3 +310,204 @@ async def test_tool_receives_a_copy_of_the_params() -> None:
     tool_call = _tc("mutating", {"msg": "hi"})
     await invoke_tool(_registry(_MutatingTool()), tool_call, EventBus(), "r1")
     assert tool_call.input == {"msg": "hi"}
+
+
+# ── 权限闸门 ─────────────────────────────────────────────────────────────────
+
+# 不传 manager 时保持旧行为：bash 直接执行，没有任何 permission 事件
+async def test_without_permission_manager_bash_runs_directly() -> None:
+    bus = EventBus()
+    events = _events(bus)
+    tool = _BashStub()
+
+    result = await invoke_tool(
+        _registry(tool), _tc("bash", {"command": "echo hi"}), bus, "r1"
+    )
+
+    assert result == ToolResult(content="ok")
+    assert tool.calls == 1
+    assert _names(events) == ["ToolCallStartedEvent", "ToolCallFinishedEvent"]
+
+
+# 静态策略 ALLOW 的工具直接执行，不发 permission 事件
+async def test_auto_allowed_tool_emits_no_permission_events() -> None:
+    mgr = PermissionManager()
+    bus = EventBus()
+    events = _events(bus)
+    tool = _ReadFileStub()
+
+    result = await invoke_tool(
+        _registry(tool),
+        _tc("read_file", {"path": "a.txt"}),
+        bus,
+        "r1",
+        permission_manager=mgr,
+        session_id="s1",
+    )
+
+    assert result == ToolResult(content="ok")
+    assert tool.calls == 1
+    assert _names(events) == ["ToolCallStartedEvent", "ToolCallFinishedEvent"]
+
+
+# 用户 allow_once：requested → granted → 执行 → finished
+async def test_user_allow_emits_granted_and_executes() -> None:
+    mgr = PermissionManager()
+    bus = EventBus()
+    events = _events(bus)
+    _auto_respond(bus, mgr, "allow_once")
+    tool = _BashStub()
+
+    result = await invoke_tool(
+        _registry(tool),
+        _tc("bash", {"command": "echo hi"}),
+        bus,
+        "r1",
+        permission_manager=mgr,
+        session_id="s1",
+    )
+
+    assert result == ToolResult(content="ok")
+    assert tool.calls == 1
+    assert _names(events) == [
+        "ToolCallStartedEvent",
+        "PermissionRequestedEvent",
+        "PermissionGrantedEvent",
+        "ToolCallFinishedEvent",
+    ]
+    requested = events[1]
+    assert isinstance(requested, PermissionRequestedEvent)
+    assert requested.param_preview == "command='echo hi'"
+    assert requested.session_id == "s1"
+    assert requested.run_id == "r1"
+    granted = events[2]
+    assert isinstance(granted, PermissionGrantedEvent)
+    assert granted.decision == "allow_once"
+
+
+# 用户拒绝：工具不执行、不重试，返回 permission_denied
+async def test_user_deny_blocks_execution() -> None:
+    mgr = PermissionManager()
+    bus = EventBus()
+    events = _events(bus)
+    _auto_respond(bus, mgr, "deny_once")
+    tool = _BashStub()
+
+    result = await invoke_tool(
+        _registry(tool),
+        _tc("bash", {"command": "echo hi"}),
+        bus,
+        "r1",
+        permission_manager=mgr,
+        session_id="s1",
+    )
+
+    assert result.is_error
+    assert result.error_type == "permission_denied"
+    assert "Permission denied by user" in result.content
+    assert tool.calls == 0
+    assert _names(events) == [
+        "ToolCallStartedEvent",
+        "PermissionRequestedEvent",
+        "PermissionDeniedEvent",
+        "ToolCallFailedEvent",
+    ]
+    denied = events[2]
+    assert isinstance(denied, PermissionDeniedEvent)
+    assert denied.decision == "deny_once"
+    failed = events[3]
+    assert isinstance(failed, ToolCallFailedEvent)
+    assert failed.error_type == "permission_denied"
+    assert failed.attempt == 1
+
+
+# 策略直接拒绝（auto_deny）不打扰用户，也不发 denied 事件
+async def test_auto_deny_emits_no_permission_event() -> None:
+    mgr = PermissionManager({"bash": ToolPolicy(default=PermissionDecision.DENY)})
+    bus = EventBus()
+    events = _events(bus)
+    tool = _BashStub()
+
+    result = await invoke_tool(
+        _registry(tool),
+        _tc("bash", {"command": "echo hi"}),
+        bus,
+        "r1",
+        permission_manager=mgr,
+        session_id="s1",
+    )
+
+    assert result.error_type == "permission_denied"
+    assert tool.calls == 0
+    assert _names(events) == ["ToolCallStartedEvent", "ToolCallFailedEvent"]
+
+
+# 审批超时：denied(decision="timeout")，工具不执行
+async def test_permission_timeout_denies_execution() -> None:
+    mgr = PermissionManager(timeout_s=0.05)
+    bus = EventBus()
+    events = _events(bus)
+    tool = _BashStub()
+
+    result = await invoke_tool(
+        _registry(tool),
+        _tc("bash", {"command": "echo hi"}),
+        bus,
+        "r1",
+        permission_manager=mgr,
+        session_id="s1",
+    )
+
+    assert result.error_type == "permission_denied"
+    assert tool.calls == 0
+    denied = [event for event in events if isinstance(event, PermissionDeniedEvent)]
+    assert len(denied) == 1
+    assert denied[0].decision == "timeout"
+
+
+# always_allow 后同一 session 第二次不再发审批请求
+async def test_always_allow_skips_the_second_prompt() -> None:
+    mgr = PermissionManager()
+    bus = EventBus()
+    events = _events(bus)
+    _auto_respond(bus, mgr, "always_allow")
+    tool = _BashStub()
+
+    for command in ("echo one", "echo two"):
+        result = await invoke_tool(
+            _registry(tool),
+            _tc("bash", {"command": command}),
+            bus,
+            "r1",
+            permission_manager=mgr,
+            session_id="s1",
+        )
+        assert result == ToolResult(content="ok")
+
+    assert tool.calls == 2
+    assert _names(events).count("PermissionRequestedEvent") == 1
+
+
+# 参数校验在权限之前：schema 错误时 manager 根本不会被调用
+async def test_schema_error_skips_permission_check() -> None:
+    mgr = _FailManager()
+
+    # 没有 params_model 的工具走 required 字段检查
+    fallback = await invoke_tool(
+        _registry(_EchoTool()),
+        _tc("echo", {}),
+        EventBus(),
+        "r1",
+        permission_manager=mgr,
+    )
+    assert fallback.error_type == "schema_error"
+
+    # 有 params_model 的工具走模型校验
+    modeled = await invoke_tool(
+        _registry(_ModelBashStub()),
+        _tc("bash", {"command": "echo hi", "timeout": 0}),
+        EventBus(),
+        "r1",
+        permission_manager=mgr,
+    )
+    assert modeled.error_type == "schema_error"
