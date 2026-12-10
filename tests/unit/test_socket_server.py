@@ -301,6 +301,94 @@ async def test_stop_closes_listening_socket(server: SocketServer) -> None:
         await asyncio.open_connection("127.0.0.1", port)
 
 
+# 长 RPC 还在等的时候，同一连接上的后续命令必须能被读进来并先返回
+async def test_slow_handler_does_not_block_other_commands(server: SocketServer) -> None:
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow(params: dict[str, Any], writer: asyncio.StreamWriter) -> dict[str, Any]:
+        started.set()
+        await release.wait()
+        return {"slow": True}
+
+    port = await start(server, {"slow": slow, "core.ping": ping_handler})
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(b'{"jsonrpc": "2.0", "id": "slow", "method": "slow", "params": {}}\n')
+        await writer.drain()
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+
+        writer.write(_PING_REQ + b"\n")
+        await writer.drain()
+
+        # slow 还没结束，ping 的响应应该先到，并按自己的 id 返回
+        first = json.loads(await asyncio.wait_for(reader.readline(), timeout=5.0))
+        assert first["id"] == "1"
+        assert first["result"]["server_version"] == "0.1.0"
+
+        release.set()
+        second = json.loads(await asyncio.wait_for(reader.readline(), timeout=5.0))
+        assert second["id"] == "slow"
+        assert second["result"] == {"slow": True}
+    finally:
+        release.set()
+        writer.close()
+        await writer.wait_closed()
+
+
+# stop() 会取消还在执行的 handler，而不是干等它自然结束
+async def test_stop_cancels_running_handlers(server: SocketServer) -> None:
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def slow(params: dict[str, Any], writer: asyncio.StreamWriter) -> None:
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    port = await start(server, {"slow": slow})
+    _reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(b'{"jsonrpc": "2.0", "id": "1", "method": "slow", "params": {}}\n')
+        await writer.drain()
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+
+        await asyncio.wait_for(server.stop(), timeout=2.0)
+        assert cancelled.is_set()
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+# 客户端在 handler 返回前断线：迟到的响应写失败被吞掉，服务端继续可用
+async def test_handler_finishing_after_disconnect_does_not_crash(server: SocketServer) -> None:
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow(params: dict[str, Any], writer: asyncio.StreamWriter) -> dict[str, Any]:
+        started.set()
+        await release.wait()
+        return {"late": True}
+
+    port = await start(server, {"slow": slow, "core.ping": ping_handler})
+    _reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(b'{"jsonrpc": "2.0", "id": "1", "method": "slow", "params": {}}\n')
+    await writer.drain()
+    await asyncio.wait_for(started.wait(), timeout=5.0)
+
+    writer.close()
+    await writer.wait_closed()
+    release.set()
+    await asyncio.sleep(0.05)  # 让迟到的响应走到 _send
+
+    [resp] = await exchange(port, _PING_REQ)
+    assert resp["id"] == "1"
+    assert resp["result"]["server_version"] == "0.1.0"
+
+
 async def test_stop_closes_idle_connections(server: SocketServer) -> None:
     port = await start(server, {"core.ping": ping_handler})
     reader, writer = await asyncio.open_connection("127.0.0.1", port)

@@ -51,6 +51,8 @@ class SocketServer:
         self._handlers: dict[str, CommandHandler] = {}
         self._server: asyncio.AbstractServer | None = None
         self._connections: set[asyncio.StreamWriter] = set()
+        # 每条命令一个 task：长 RPC 不能挡住同连接的后续命令
+        self._handler_tasks: set[asyncio.Task[None]] = set()
 
     # 连接的标识，写进 trace 的 client_id；拿不到 peername 时给个占位
     @staticmethod
@@ -88,10 +90,15 @@ class SocketServer:
         # 客户端（比如 TUI）也收不到 EOF，不知道 core 已经停了
         for writer in list(self._connections):
             writer.close()
+        # 还在跑的 handler 也要取消，否则它们会继续往已经关闭的连接写
+        for task in list(self._handler_tasks):
+            task.cancel()
         try:
             await asyncio.wait_for(self._server.wait_closed(), timeout=2.0)
         except TimeoutError:
             logger.warning("timed out waiting for the server to close")
+        if self._handler_tasks:
+            await asyncio.gather(*self._handler_tasks, return_exceptions=True)
 
     # 处理单个客户端连接，完成后关闭写流
     async def _handle_connection(
@@ -130,7 +137,20 @@ class SocketServer:
             if not line:
                 return
 
-            await self._handle_line(line, writer)
+            # 每条命令独立 task：session.send_message 这类长 RPC 返回值之前，
+            # 同一连接上的 permission.respond 仍然要能被读进来
+            task = asyncio.create_task(self._handle_line(line, writer))
+            self._handler_tasks.add(task)
+            task.add_done_callback(self._on_handler_done)
+
+    # handler task 结束时清理并取走异常，避免 "Task exception was never retrieved"
+    def _on_handler_done(self, task: asyncio.Task[None]) -> None:
+        self._handler_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error("command handler failed: %s", exc)
 
     # 解析单行 JSON-RPC 请求并调用对应 handler，将结果或错误写回客户端
     async def _handle_line(self, line: bytes, writer: asyncio.StreamWriter) -> None:
@@ -183,9 +203,14 @@ class SocketServer:
         await self._send(writer, JsonRpcSuccess(id=req.id, result=result_data))
 
     # 将 pydantic 消息序列化为 JSON 行并写入流，随后刷新缓冲区
+    # 客户端可能已经断线：写失败只记 debug，不让 handler task 带着异常结束
     async def _send(self, writer: asyncio.StreamWriter, msg: BaseModel) -> None:
-        writer.write(msg.model_dump_json().encode() + b"\n")
-        await writer.drain()
+        try:
+            writer.write(msg.model_dump_json().encode() + b"\n")
+            await writer.drain()
+        except OSError:
+            logger.debug("client disconnected before response could be sent")
+            return
         if self._trace is not None:
             self._trace.emit(
                 TraceRecord(
