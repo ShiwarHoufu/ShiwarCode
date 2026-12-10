@@ -4,12 +4,13 @@ from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any
 
+import anthropic
 import pytest
 from anthropic.types import TextBlock, ToolUseBlock, Usage
 from pydantic import BaseModel
 
 from shiwarcode.core.bus.event_bus import EventBus
-from shiwarcode.core.bus.events import LlmUsageEvent
+from shiwarcode.core.bus.events import LlmTokenEvent, LlmUsageEvent
 from shiwarcode.core.llm.base import DEFAULT_SYSTEM_PROMPT
 from shiwarcode.core.llm.provider import DeepSeekProvider
 from shiwarcode.core.llm.types import ToolCallBlock, UsageStats
@@ -52,6 +53,42 @@ class _FakeMessages:
 class _FakeClient:
     def __init__(self, stream: _FakeStream) -> None:
         self.messages = _FakeMessages(stream)
+
+
+# 吐完预置 chunk 后抛指定异常，模拟流式中途断开
+class _FailingStream(_FakeStream):
+    def __init__(self, chunks: list[str], final: Any, error: BaseException) -> None:
+        super().__init__(chunks, final)
+        self._error = error
+
+    async def _iter(self) -> AsyncIterator[str]:
+        for chunk in self._chunks:
+            yield chunk
+        raise self._error
+
+
+# 每次 stream() 依次返回不同的假流，用于验证重试次数
+class _SequencedMessages:
+    def __init__(self, streams: list[_FakeStream]) -> None:
+        self._streams = streams
+        self.calls = 0
+        self.kwargs: dict[str, Any] = {}
+
+    def stream(self, **kwargs: Any) -> _FakeStream:
+        self.kwargs = kwargs
+        index = min(self.calls, len(self._streams) - 1)
+        self.calls += 1
+        return self._streams[index]
+
+
+class _SequencedClient:
+    def __init__(self, streams: list[_FakeStream]) -> None:
+        self.messages = _SequencedMessages(streams)
+
+
+# SDK 要求 request 对象，但重试逻辑只关心异常类型
+def _connection_error(message: str = "connection dropped") -> anthropic.APIConnectionError:
+    return anthropic.APIConnectionError(message=message, request=None)  # type: ignore[arg-type]
 
 
 # 构造一个只带 content / usage / stop_reason 的假最终消息
@@ -246,6 +283,84 @@ async def test_chat_does_not_treat_missing_stop_reason_as_end_turn() -> None:
         messages=[], tool_schemas=[], bus=EventBus(), run_id="r1"
     )
     assert response.stop_reason == "unknown"
+
+
+# 第一次流中途断开：重试成功，响应文本来自第二次尝试；token 只发过第一次的
+async def test_chat_retries_transient_stream_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr("shiwarcode.core.llm.provider.asyncio.sleep", fake_sleep)
+
+    flaky = _FailingStream(["partial"], _final([_text("partial")]), _connection_error())
+    good = _FakeStream(["hello", " world"], _final([_text("hello world")]))
+    client = _SequencedClient([flaky, good])
+    bus = EventBus()
+    events = _events(bus)
+
+    response = await DeepSeekProvider("deepseek-flash", client=client).chat(
+        messages=[], tool_schemas=[], bus=bus, run_id="r1"
+    )
+
+    assert response.text == "hello world"
+    assert client.messages.calls == 2
+    assert delays == [1.0]
+    tokens = [e.token for e in events if isinstance(e, LlmTokenEvent)]
+    assert tokens == ["partial"]  # 第二次尝试不再发 token，避免重复
+    assert sum(isinstance(e, LlmUsageEvent) for e in events) == 1
+
+
+# 连续 3 次断连：退避 1s / 2s 后抛出最后一次异常
+async def test_chat_raises_after_three_transient_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr("shiwarcode.core.llm.provider.asyncio.sleep", fake_sleep)
+
+    streams = [
+        _FailingStream([], _final([]), _connection_error("drop")) for _ in range(3)
+    ]
+    client = _SequencedClient(streams)
+
+    with pytest.raises(anthropic.APIConnectionError):
+        await DeepSeekProvider("deepseek-flash", client=client).chat(
+            messages=[], tool_schemas=[], bus=EventBus(), run_id="r1"
+        )
+
+    assert client.messages.calls == 3
+    assert delays == [1.0, 2.0]
+
+
+# 非传输层异常不重试，直接冒泡
+async def test_chat_does_not_retry_non_transient_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr("shiwarcode.core.llm.provider.asyncio.sleep", fake_sleep)
+
+    client = _SequencedClient(
+        [_FailingStream([], _final([]), ValueError("bad request"))]
+    )
+
+    with pytest.raises(ValueError, match="bad request"):
+        await DeepSeekProvider("deepseek-flash", client=client).chat(
+            messages=[], tool_schemas=[], bus=EventBus(), run_id="r1"
+        )
+
+    assert client.messages.calls == 1
+    assert delays == []
 
 
 def test_missing_api_key_raises() -> None:

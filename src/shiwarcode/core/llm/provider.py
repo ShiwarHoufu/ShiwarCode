@@ -1,3 +1,5 @@
+import asyncio
+import logging
 from typing import Any
 
 import anthropic
@@ -9,6 +11,10 @@ from shiwarcode.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
 
 _DEEPSEEK_BASE_URL = "https://api.deepseek.com/anthropic"
 _MAX_TOKENS = 8192  # DeepSeek 非思考模式的默认值
+_MAX_STREAM_RETRIES = 3
+_RETRY_BACKOFF_S = (1.0, 2.0, 4.0)
+
+log = logging.getLogger(__name__)
 
 
 class DeepSeekProvider:
@@ -62,11 +68,43 @@ class DeepSeekProvider:
             kwargs["tools"] = tool_schemas
 
         text_parts: list[str] = []
-        async with self._client.messages.stream(**kwargs) as stream:
-            async for text in stream.text_stream:
-                await bus.publish(LlmTokenEvent(run_id=run_id, token=text))
-                text_parts.append(text)
-            final = await stream.get_final_message()
+        final: Any = None
+        for attempt in range(1, _MAX_STREAM_RETRIES + 1):
+            # 每次尝试重置 text_parts，最终响应取成功那一次的完整文本
+            text_parts = []
+            try:
+                async with self._client.messages.stream(**kwargs) as stream:
+                    async for text in stream.text_stream:
+                        # 只在第一次尝试发 token
+                        if attempt == 1:
+                            await bus.publish(LlmTokenEvent(run_id=run_id, token=text))
+                        text_parts.append(text)
+                    final = await stream.get_final_message()
+                break
+            except anthropic.APIConnectionError as exc:
+                # SDK 会把传输层的断连 / 读错误 / 超时统一包成 APIConnectionError
+                if attempt == _MAX_STREAM_RETRIES:
+                    log.error(
+                        "stream failed after %d attempts run_id=%s step=%d: %s",
+                        _MAX_STREAM_RETRIES,
+                        run_id,
+                        step,
+                        exc,
+                    )
+                    raise
+                delay = _RETRY_BACKOFF_S[attempt - 1]
+                log.warning(
+                    "stream dropped (attempt %d/%d) run_id=%s step=%d: %s — retrying in %.0fs",
+                    attempt,
+                    _MAX_STREAM_RETRIES,
+                    run_id,
+                    step,
+                    exc,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+
+        assert final is not None
 
         usage = final.usage
         cache_read: int = getattr(usage, "cache_read_input_tokens", 0) or 0
