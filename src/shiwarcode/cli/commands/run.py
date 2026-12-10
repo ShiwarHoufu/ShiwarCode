@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from shiwarcode.cli.console import use_utf8_output
 from shiwarcode.core.bus.events import (
     LlmTokenEvent,
+    PermissionRequestedEvent,
     RunFinishedEvent,
     RunStartedEvent,
     StepFinishedEvent,
@@ -19,7 +20,14 @@ from shiwarcode.core.bus.events import (
 from shiwarcode.core.config import Settings
 from shiwarcode.core.transport.socket_client import IpcError, SocketClient
 
-_TOPICS = ["run.*", "step.*", "tool.*", "llm.*"]  # 订阅哪些事件
+_TOPICS = ["run.*", "step.*", "tool.*", "llm.*", "permission.*"]
+
+_DECISION_MAP: dict[str, str] = {
+    "y": "allow_once",
+    "a": "always_allow",
+    "n": "deny_once",
+    "d": "always_deny",
+}
 
 
 class StdoutPrinter:
@@ -30,7 +38,7 @@ class StdoutPrinter:
         self.status: str | None = None  # run 结束后的终态，供 cmd_run 决定退出码
 
     # token 是行内输出的，后面要打印整行内容前先补一个换行
-    def _ensure_newline(self) -> None:
+    def ensure_newline(self) -> None:
         if self._inline:
             print()
             self._inline = False
@@ -41,7 +49,7 @@ class StdoutPrinter:
             print(f"[run] {event.run_id}")
 
         elif isinstance(event, StepStartedEvent):
-            self._ensure_newline()
+            self.ensure_newline()
             print(f"[step {event.step}] planning...")
 
         elif isinstance(event, LlmTokenEvent):
@@ -49,7 +57,7 @@ class StdoutPrinter:
             self._inline = True
 
         elif isinstance(event, ToolCallStartedEvent):
-            self._ensure_newline()
+            self.ensure_newline()
             params = json.dumps(event.params, ensure_ascii=False)
             print(f"[tool] {event.tool_name} {params}")
 
@@ -60,15 +68,58 @@ class StdoutPrinter:
             print(f"[tool] {event.tool_name} FAILED  {event.error_message}", file=sys.stderr)
 
         elif isinstance(event, StepFinishedEvent):
-            self._ensure_newline()
+            self.ensure_newline()
             print(f"[step {event.step}] done")
 
         elif isinstance(event, RunFinishedEvent):
-            self._ensure_newline()
+            self.ensure_newline()
             self.status = event.status
             elapsed = time.monotonic() - self._run_start
             reason = f" ({event.reason})" if event.reason else ""
             print(f"[run] {event.status}{reason}  {event.steps} steps  {elapsed:.1f}s")
+
+
+# 非交互环境（CI / 管道）没有 stdin：立即拒绝，别让 run 空等 60 秒
+async def _ask_permission(event: PermissionRequestedEvent) -> str:
+    if not sys.stdin.isatty():
+        print(
+            f"[permission] non-interactive run: denying {event.tool_name}",
+            file=sys.stderr,
+        )
+        return "deny_once"
+
+    print(f"[permission] {event.tool_name}  {event.param_preview}")
+    print("  y=allow once  a=always allow  n=deny once  d=always deny")
+    loop = asyncio.get_running_loop()
+    try:
+        answer = await loop.run_in_executor(None, input, "permission> ")
+    except (EOFError, KeyboardInterrupt):
+        print("  no answer; denying", file=sys.stderr)
+        return "deny_once"
+
+    decision = _DECISION_MAP.get(answer.strip().lower())
+    if decision is None:
+        print("  invalid choice; denying", file=sys.stderr)
+        return "deny_once"
+    return decision
+
+
+# 回答一次审批请求；由 on_event 起独立 task，避免在读循环里 await send_command 死锁
+async def _handle_permission(
+    event: PermissionRequestedEvent, client: SocketClient
+) -> None:
+    decision = await _ask_permission(event)
+    try:
+        await client.send_command(
+            "permission.respond",
+            {
+                "type": "permission.respond",
+                "tool_use_id": event.tool_use_id,
+                "decision": decision,
+            },
+        )
+    except (IpcError, OSError, RuntimeError) as e:
+        print(f"error: failed to answer permission ({e})", file=sys.stderr)
 
 
 # 异步核心
@@ -84,10 +135,16 @@ async def _run_async(goal: str, config: Settings) -> int:
 
     printer = StdoutPrinter()
     finished = asyncio.Event()
+    permission_tasks: set[asyncio.Task[None]] = set()
 
     async def on_event(event: BaseModel) -> None:
         await printer.handle(event)
-        if isinstance(event, RunFinishedEvent):
+        if isinstance(event, PermissionRequestedEvent):
+            printer.ensure_newline()
+            task = asyncio.create_task(_handle_permission(event, client))
+            permission_tasks.add(task)
+            task.add_done_callback(permission_tasks.discard)
+        elif isinstance(event, RunFinishedEvent):
             finished.set()
 
     client.on_event(on_event)
@@ -113,6 +170,10 @@ async def _run_async(goal: str, config: Settings) -> int:
         print("error: lost connection to core", file=sys.stderr)
     finally:
         # 两个 task 都要取消：出错或断线时 finished 永远不会置位，只取消 loop_task 会卡在 gather 上
+        for task in list(permission_tasks):
+            task.cancel()
+        if permission_tasks:
+            await asyncio.gather(*permission_tasks, return_exceptions=True)
         loop_task.cancel()
         finished_task.cancel()
         await asyncio.gather(loop_task, finished_task, return_exceptions=True)

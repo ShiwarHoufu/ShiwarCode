@@ -1,11 +1,14 @@
 import asyncio
 import sys
+from typing import Any
 
 from pydantic import BaseModel
 
 from shiwarcode.cli.console import use_utf8_output
 from shiwarcode.core.bus.events import (
     LlmTokenEvent,
+    PermissionDeniedEvent,
+    PermissionRequestedEvent,
     SessionClosedEvent,
     SessionWaitingForInputEvent,
     ToolCallFailedEvent,
@@ -14,13 +17,22 @@ from shiwarcode.core.bus.events import (
 from shiwarcode.core.config import Settings
 from shiwarcode.core.transport.socket_client import IpcError, SocketClient
 
-_TOPICS = ["session.*", "run.*", "step.*", "tool.*", "llm.token"]  # chat 关注的事件
+_TOPICS = ["session.*", "run.*", "step.*", "tool.*", "llm.token", "permission.*"]
+
+_DECISION_MAP: dict[str, str] = {
+    "y": "allow_once",
+    "a": "always_allow",
+    "n": "deny_once",
+    "d": "always_deny",
+}
+_PERMISSION_HINT = "  y=allow once  a=always allow  n=deny once  d=always deny"
 
 
 class ChatPrinter:
-    # 初始化行内 token 输出状态
+    # 初始化行内 token 输出状态和待审批请求
     def __init__(self) -> None:
         self._inline = False
+        self.pending_permission_id: str | None = None
 
     # 若当前 token 还没换行，先补一个换行
     def ensure_newline(self) -> None:
@@ -28,7 +40,7 @@ class ChatPrinter:
             print()
             self._inline = False
 
-    # 按事件类型打印 token、工具调用和会话状态
+    # 按事件类型打印 token、工具调用、权限审批和会话状态
     async def handle(self, event: BaseModel) -> None:
         if isinstance(event, LlmTokenEvent):
             print(event.token, end="", flush=True)
@@ -39,8 +51,19 @@ class ChatPrinter:
         elif isinstance(event, ToolCallFailedEvent):
             self.ensure_newline()
             print(f"[tool] {event.tool_name} FAILED  {event.error_message}", file=sys.stderr)
+        elif isinstance(event, PermissionRequestedEvent):
+            self.ensure_newline()
+            print(f"[permission] {event.tool_name}  {event.param_preview}")
+            print(_PERMISSION_HINT)
+            self.pending_permission_id = event.tool_use_id
+        elif isinstance(event, PermissionDeniedEvent):
+            self.ensure_newline()
+            print(f"[permission] denied ({event.decision})")
+            if self.pending_permission_id == event.tool_use_id:
+                self.pending_permission_id = None
         elif isinstance(event, SessionWaitingForInputEvent):
             self.ensure_newline()
+            self.pending_permission_id = None
             print("[waiting for input]")
         elif isinstance(event, SessionClosedEvent):
             self.ensure_newline()
@@ -53,7 +76,7 @@ async def _readline(prompt: str) -> str:
     return await loop.run_in_executor(None, input, prompt)
 
 
-# 异步核心：创建 chat 会话，循环读取输入并发送给 core
+# 异步核心：创建 chat 会话，循环读取输入并发送给 core；权限请求优先处理审批
 async def _chat_async(config: Settings) -> int:
     client = SocketClient(config.host, config.port)
     try:
@@ -66,6 +89,26 @@ async def _chat_async(config: Settings) -> int:
     printer = ChatPrinter()
     client.on_event(printer.handle)
     loop_task = asyncio.create_task(client.run_event_loop())
+    # 发送放后台 task：session.send_message 是长 RPC，主循环要能继续读审批决策
+    send_task: asyncio.Task[dict[str, Any]] | None = None
+
+    # 收掉已完成的发送任务；连接断了返回 True
+    async def reap_send_task() -> bool:
+        nonlocal send_task
+        if send_task is None or not send_task.done():
+            return False
+        task, send_task = send_task, None
+        try:
+            await task
+        except IpcError as e:
+            printer.ensure_newline()
+            print(f"error: {e}", file=sys.stderr)
+        except (OSError, RuntimeError) as e:
+            printer.ensure_newline()
+            print(f"error: lost connection to core ({e})", file=sys.stderr)
+            return True
+        return False
+
     try:
         await client.send_command(
             "event.subscribe", {"type": "event.subscribe", "topics": _TOPICS}
@@ -80,13 +123,48 @@ async def _chat_async(config: Settings) -> int:
             try:
                 line = await _readline("> ")
             except (EOFError, KeyboardInterrupt):
+                await reap_send_task()
                 break
+
+            if await reap_send_task():
+                break
+
             content = line.strip()
             if not content:
                 continue
-            try:
-                # 这一轮可能要跑很久，不能套用默认的 10s 超时
-                await client.send_command(
+
+            # 有待审批请求时，输入优先解释为决策
+            if printer.pending_permission_id is not None:
+                decision = _DECISION_MAP.get(content.lower())
+                if decision is None:
+                    print(_PERMISSION_HINT)
+                    continue
+                tool_use_id = printer.pending_permission_id
+                printer.pending_permission_id = None
+                try:
+                    await client.send_command(
+                        "permission.respond",
+                        {
+                            "type": "permission.respond",
+                            "tool_use_id": tool_use_id,
+                            "decision": decision,
+                        },
+                    )
+                except IpcError as e:
+                    printer.ensure_newline()
+                    print(f"error: {e}", file=sys.stderr)
+                except (OSError, RuntimeError) as e:
+                    printer.ensure_newline()
+                    print(f"error: lost connection to core ({e})", file=sys.stderr)
+                    break
+                continue
+
+            if send_task is not None:
+                print("agent is busy — wait for [waiting for input]")
+                continue
+
+            send_task = asyncio.create_task(
+                client.send_command(
                     "session.send_message",
                     {
                         "type": "session.send_message",
@@ -95,13 +173,14 @@ async def _chat_async(config: Settings) -> int:
                     },
                     timeout=None,
                 )
-            except IpcError as e:
-                printer.ensure_newline()
-                print(f"error: {e}", file=sys.stderr)
-            except (OSError, RuntimeError) as e:
-                printer.ensure_newline()
-                print(f"error: lost connection to core ({e})", file=sys.stderr)
-                break
+            )
+            # 让发送 task 先起步；真实场景下下一次 _readline 会阻塞在 stdin
+            await asyncio.sleep(0)
+
+        if send_task is not None:
+            send_task.cancel()
+            await asyncio.gather(send_task, return_exceptions=True)
+            send_task = None
 
         try:
             await client.send_command(
@@ -116,6 +195,9 @@ async def _chat_async(config: Settings) -> int:
         print(f"error: lost connection to core ({e})", file=sys.stderr)
         return 1
     finally:
+        if send_task is not None:
+            send_task.cancel()
+            await asyncio.gather(send_task, return_exceptions=True)
         loop_task.cancel()
         await asyncio.gather(loop_task, return_exceptions=True)
         await client.close()

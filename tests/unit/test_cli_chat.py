@@ -8,7 +8,12 @@ from pydantic import BaseModel
 from shiwarcode.cli import main as main_module
 from shiwarcode.cli.commands import chat as chat_module
 from shiwarcode.cli.commands.chat import ChatPrinter, cmd_chat
-from shiwarcode.core.bus.events import LlmTokenEvent, SessionWaitingForInputEvent
+from shiwarcode.core.bus.events import (
+    LlmTokenEvent,
+    PermissionDeniedEvent,
+    PermissionRequestedEvent,
+    SessionWaitingForInputEvent,
+)
 from shiwarcode.core.config import Settings
 from shiwarcode.core.transport.socket_client import IpcError
 
@@ -19,6 +24,8 @@ pytestmark = pytest.mark.usefixtures("isolated_env")
 class _FakeClient:
     connect_error: OSError | None = None
     send_error: IpcError | None = None
+    permission_request: PermissionRequestedEvent | None = None
+    block_send: asyncio.Event | None = None
     instances: list["_FakeClient"] = []
 
     def __init__(self, host: str, port: int) -> None:
@@ -55,10 +62,16 @@ class _FakeClient:
         if method == "session.send_message":
             if _FakeClient.send_error is not None:
                 raise _FakeClient.send_error
+            if _FakeClient.block_send is not None:
+                await _FakeClient.block_send.wait()
             await self.emit(LlmTokenEvent(run_id="run-1", token="hi"))
-            await self.emit(
-                SessionWaitingForInputEvent(session_id="sess-1", last_run_id="run-1")
-            )
+            if _FakeClient.permission_request is not None:
+                # 有审批时不发 waiting，让输入保持"决策"语义
+                await self.emit(_FakeClient.permission_request)
+            else:
+                await self.emit(
+                    SessionWaitingForInputEvent(session_id="sess-1", last_run_id="run-1")
+                )
             return {"run_id": "run-1"}
         if method == "session.close":
             return {"status": "closed"}
@@ -69,8 +82,21 @@ class _FakeClient:
 def _fake_client(monkeypatch: pytest.MonkeyPatch) -> None:
     _FakeClient.connect_error = None
     _FakeClient.send_error = None
+    _FakeClient.permission_request = None
+    _FakeClient.block_send = None
     _FakeClient.instances = []
     monkeypatch.setattr(chat_module, "SocketClient", _FakeClient)
+
+
+def _permission_request() -> PermissionRequestedEvent:
+    return PermissionRequestedEvent(
+        run_id="run-1",
+        tool_use_id="t1",
+        tool_name="bash",
+        params={"command": "echo hi"},
+        param_preview="command='echo hi'",
+        session_id="sess-1",
+    )
 
 
 # 按顺序返回预设输入，耗尽后抛 EOFError 模拟 Ctrl-D
@@ -102,6 +128,7 @@ async def test_chat_async_runs_one_turn(
         "session.close",
     ]
     assert "session.*" in client.commands[0][1]["topics"]
+    assert "permission.*" in client.commands[0][1]["topics"]
     assert client.commands[1][1]["mode"] == "chat"
     assert client.commands[2][1]["content"] == "hello"
     assert client.commands[2][2] is None  # 长 RPC 不套默认超时
@@ -137,6 +164,84 @@ async def test_chat_async_keeps_going_after_ipc_error(
 
     assert code == 0
     assert "session busy" in capsys.readouterr().err
+
+
+# 有待审批请求时，输入被解释为决策而不是聊天消息
+async def test_chat_answers_permission_request(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _FakeClient.permission_request = _permission_request()
+    _fake_inputs(monkeypatch, "do it", "y")
+
+    code = await chat_module._chat_async(Settings())
+
+    assert code == 0
+    client = _FakeClient.instances[-1]
+    assert (
+        "permission.respond",
+        {"type": "permission.respond", "tool_use_id": "t1", "decision": "allow_once"},
+        10.0,
+    ) in client.commands
+    assert all(
+        not (method == "session.send_message" and params.get("content") == "y")
+        for method, params, _timeout in client.commands
+    )
+
+    out = capsys.readouterr().out
+    assert "[permission] bash  command='echo hi'" in out
+    assert "y=allow once" in out
+
+
+# 非法的决策字母只打印提示，不发送任何命令
+async def test_chat_invalid_decision_prints_hint(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _FakeClient.permission_request = _permission_request()
+    _fake_inputs(monkeypatch, "do it", "x", "n")
+
+    code = await chat_module._chat_async(Settings())
+
+    assert code == 0
+    client = _FakeClient.instances[-1]
+    responds = [cmd for cmd in client.commands if cmd[0] == "permission.respond"]
+    assert len(responds) == 1
+    assert responds[0][1]["decision"] == "deny_once"
+
+    out = capsys.readouterr().out
+    assert out.count("y=allow once") >= 2  # 请求时一次 + 非法输入时一次
+
+
+# 上一轮还没结束时，第二条消息被拒绝
+async def test_chat_rejects_second_message_while_busy(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _FakeClient.block_send = asyncio.Event()  # 永远不 set：send_message 一直挂着
+    _fake_inputs(monkeypatch, "first", "second")
+
+    code = await chat_module._chat_async(Settings())
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "agent is busy" in out
+    client = _FakeClient.instances[-1]
+    sends = [cmd for cmd in client.commands if cmd[0] == "session.send_message"]
+    assert len(sends) == 1
+    assert sends[0][1]["content"] == "first"
+
+
+# denied 事件（超时 / 断连）清掉 pending 状态
+async def test_printer_clears_pending_on_denied(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    printer = ChatPrinter()
+    await printer.handle(_permission_request())
+    assert printer.pending_permission_id == "t1"
+
+    await printer.handle(
+        PermissionDeniedEvent(run_id="run-1", tool_use_id="t1", decision="timeout")
+    )
+    assert printer.pending_permission_id is None
+    assert "denied (timeout)" in capsys.readouterr().out
 
 
 # token 行内输出，遇到 waiting 提示前补换行

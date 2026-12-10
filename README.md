@@ -66,30 +66,6 @@ uv run shiwar chat                   # 多轮交互会话
 uv run shiwar trace [RUN_ID]         # 查看 trace 时间线
 ```
 
-#### `shiwar run`
-
-```bash
-uv run shiwar run --goal "在 tmp/ 下写一个 hello.py 并用 bash 运行"
-```
-
-- 立即拿到 `run_id`，随后等待 `run.finished`。
-- 退出码：成功 `0`，失败 `1`，`Ctrl+C` 为 `130`。
-- 事件与任务记录落在 `runs/<run_id>/`。
-
-#### `shiwar chat`
-
-```bash
-uv run shiwar chat
-> 记住：本项目用 Python 3.12
-> 我刚才让你记住什么？
-[waiting for input]
-# Ctrl+D（EOF）退出并关闭会话
-```
-
-- 启动时创建一个 `chat` 会话，每轮 `session.send_message` 会等到整轮 run 结束。
-- 会话历史、笔记分别写到 `sessions/<sid>/thread.jsonl`、`sessions/<sid>/notes.md`。
-- `Ctrl+D` 退出；`Ctrl+C` 退出码 `130`。
-
 #### `shiwar trace`
 
 ```bash
@@ -121,6 +97,7 @@ uv run shiwar-tui --replay RUN_ID    # 连接时回放某次 run 的历史事件
 | `Shift+Enter` / `Alt+Enter` / `Cmd+Enter` / `Ctrl+J` | 换行 |
 | `Ctrl+Q` | 退出（退出前尽力关闭会话） |
 | 鼠标点击工具块 | 展开 / 折叠完整的参数与输出 |
+| 审批时| 允许一次 / 总是允许 / 拒绝 / 总是拒绝（`↑/↓` + `Enter` 也可以） |
 
 ---
 
@@ -143,6 +120,8 @@ uv run shiwar-tui --replay RUN_ID    # 连接时回放某次 run 的历史事件
 | `SHIWAR_TRACE_ENABLED` | `true` | 是否写 trace |
 | `SHIWAR_TRACE_FILE` | `~/.shiwar/traces/core.jsonl` | trace 文件位置 |
 | `SHIWAR_TRACE_INCLUDE_LLM_PAYLOAD` | `true` | `false` 时 trace 只记条数/用量，不落完整 prompt |
+| `SHIWAR_PERMISSION_TIMEOUT_S` | `60` | 审批超时秒数；`0` = 不超时 |
+| `SHIWAR_PERMISSION_POLICY_FILE` | `~/.shiwar/policy.toml` | always 决策的持久化文件 |
 | `SHIWAR_CONFIG` | `~/.shiwar/config.toml` | 只能作为真实环境变量设置 |
 
 TOML 示例：
@@ -153,6 +132,7 @@ port = 7438
 max_steps = 20
 llm_model = "deepseek-flash"
 trace_include_llm_payload = false
+permission_timeout_s = 60
 ```
 
 ---
@@ -176,6 +156,7 @@ trace_include_llm_payload = false
 
 - `~/.shiwar/traces/core.jsonl`：系统级 trace。
 - `~/.shiwar/logs/core.log`：守护进程日志（可关闭）。
+- `~/.shiwar/policy.toml`：跨 session 的权限决策（`always_allow` / `always_deny`）。
 
 ---
 
@@ -192,6 +173,31 @@ trace_include_llm_payload = false
 | `task_list` | — | 列出带状态标记的任务 |
 | `task_get` | `task_id` | 查看任务 JSON |
 | `note_save` | `content` | 仅会话 run 注册；把持久事实写入 `notes.md`，后续轮次注入 system prompt |
+
+
+---
+
+## 权限审批
+
+模型执行工具前会先过一遍策略；需要审批时由客户端提示，服务端挂起等待回答。
+
+默认策略：
+
+- `bash` 命令里出现绝对路径、`~`、`..`、盘符、UNC、`%USERPROFILE%`、`$env:` 或显式 `cd` 时，**强制每次审批**，即使之前选过“总是允许”。
+- `always_allow` / `always_deny` 同时写 session 内存和 `~/.shiwar/policy.toml`；`allow_once` / `deny_once` 只对本次生效。
+- 审批超时（默认 60 秒，`permission_timeout_s=0` 表示不超时）按拒绝处理；会话关闭时挂起的审批也会被拒绝。
+
+`policy.toml` 示例：
+
+```toml
+[always]
+bash = "allow"
+write_file = "deny"
+```
+
+- 只认 `allow` / `deny`，其它值忽略。
+- 删除该文件即可重置所有持久化决策。
+- 运行中修改需要重启 core 才生效。
 
 
 ---
@@ -226,6 +232,7 @@ src/shiwarcode/
 │   ├── loop.py           # AgentLoop：plan → act → observe
 │   ├── context.py        # ExecutionContext：消息历史 / 笔记 / 终态
 │   ├── session/          # 会话模型、文件存储、SessionManager
+│   ├── permissions/      # 工具权限策略、policy.toml 持久化、审批挂起
 │   ├── tools/            # 工具基类、注册表、内置工具
 │   ├── bus/              # JSON-RPC 协议模型、EventBus、事件写盘
 │   ├── llm/              # LLMProvider 协议与 DeepSeek 实现
@@ -239,4 +246,4 @@ src/shiwarcode/
 
 - `tests/unit/`：不联网、不依赖 daemon，用 `tmp_path` 和假 provider。
 - `tests/integration/`：大部分会 spawn 真实 core 子进程；需要真实 API 的用例在没 key 时自动 skip。
-- 测试里 `isolated_env` 会把 cwd 切到临时目录，不会污染仓库的 `runs/` 和 `sessions/`。
+- 测试里 `isolated_env` 会把 cwd 切到临时目录，并把权限策略文件指到 tmp，不会污染仓库的 `runs/`、`sessions/` 或真实 home。
