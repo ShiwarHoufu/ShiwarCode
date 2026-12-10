@@ -76,6 +76,21 @@ class SessionCloseResult(BaseModel):
     status: SessionStatus
 
 
+PermissionDecisionResponse = Literal[
+    "allow_once", "always_allow", "deny_once", "always_deny"
+]
+
+
+class PermissionRespondCommand(BaseModel):
+    type: Literal["permission.respond"] = "permission.respond"
+    tool_use_id: str
+    decision: PermissionDecisionResponse
+
+
+class PermissionRespondResult(BaseModel):
+    ok: bool = True
+
+
 # 根据 type 字段决定命令类型的判别联合
 Command = Annotated[
     PingCommand
@@ -84,6 +99,7 @@ Command = Annotated[
     | SessionCreateCommand
     | SessionSendMessageCommand
     | SessionGetHistoryCommand
-    | SessionCloseCommand,
+    | SessionCloseCommand
+    | PermissionRespondCommand,
     Discriminator("type"),
 ]

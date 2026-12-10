@@ -10,6 +10,9 @@ from shiwarcode.core.bus.events import (
     LlmModelSelectedEvent,
     LlmTokenEvent,
     LlmUsageEvent,
+    PermissionDeniedEvent,
+    PermissionGrantedEvent,
+    PermissionRequestedEvent,
     RunFinishedEvent,
     RunStartedEvent,
     SessionClosedEvent,
@@ -183,6 +186,36 @@ def test_tool_call_finished_event_round_trips_output() -> None:
             SessionWaitingForInputEvent,
         ),
         ({"type": "session.closed", "session_id": "s1"}, SessionClosedEvent),
+        (
+            {
+                "type": "permission.requested",
+                "run_id": "r1",
+                "tool_use_id": "t1",
+                "tool_name": "bash",
+                "params": {"command": "echo hi"},
+                "param_preview": "command='echo hi'",
+                "session_id": "s1",
+            },
+            PermissionRequestedEvent,
+        ),
+        (
+            {
+                "type": "permission.granted",
+                "run_id": "r1",
+                "tool_use_id": "t1",
+                "decision": "allow_once",
+            },
+            PermissionGrantedEvent,
+        ),
+        (
+            {
+                "type": "permission.denied",
+                "run_id": "r1",
+                "tool_use_id": "t1",
+                "decision": "timeout",
+            },
+            PermissionDeniedEvent,
+        ),
     ],
 )
 def test_event_union_dispatches_new_types(
@@ -191,3 +224,35 @@ def test_event_union_dispatches_new_types(
     evt = _EVENT_ADAPTER.validate_python(payload)
     assert isinstance(evt, expected)
     assert isinstance(_EVENT_ADAPTER.validate_json(_EVENT_ADAPTER.dump_json(evt)), expected)
+
+
+# 审批请求事件保留完整参数，ts 是 datetime 并随 JSON 往返
+def test_permission_requested_event_roundtrip() -> None:
+    evt = PermissionRequestedEvent(
+        run_id="r1",
+        tool_use_id="t1",
+        tool_name="bash",
+        params={"command": "echo hi"},
+        param_preview="command='echo hi'",
+        session_id="s1",
+    )
+    evt2 = PermissionRequestedEvent.model_validate_json(evt.model_dump_json())
+    assert evt2.type == "permission.requested"
+    assert evt2.params == {"command": "echo hi"}
+    assert evt2.param_preview == "command='echo hi'"
+    assert evt2.session_id == "s1"
+    assert evt2.ts == evt.ts
+
+
+# granted / denied 的 decision 原样往返
+def test_permission_decision_events_roundtrip() -> None:
+    granted = PermissionGrantedEvent(run_id="r1", tool_use_id="t1", decision="allow_once")
+    denied = PermissionDeniedEvent(run_id="r1", tool_use_id="t1", decision="timeout")
+    assert PermissionGrantedEvent.model_validate_json(granted.model_dump_json()) == granted
+    assert PermissionDeniedEvent.model_validate_json(denied.model_dump_json()) == denied
+
+
+# 缺少必填字段时拒绝
+def test_permission_granted_event_requires_decision() -> None:
+    with pytest.raises(ValidationError):
+        PermissionGrantedEvent.model_validate({"run_id": "r1", "tool_use_id": "t1"})

@@ -154,6 +154,35 @@ class SessionClosedEvent(BaseModel):
     ts: datetime = Field(default_factory=_now)
 
 
+class PermissionRequestedEvent(BaseModel):
+    type: Literal["permission.requested"] = "permission.requested"
+    run_id: str
+    tool_use_id: str
+    tool_name: str
+    params: dict[str, Any]
+    param_preview: str
+    session_id: str
+    ts: datetime = Field(default_factory=_now)
+
+
+class PermissionGrantedEvent(BaseModel):
+    type: Literal["permission.granted"] = "permission.granted"
+    run_id: str
+    tool_use_id: str
+    # "allow_once" | "always_allow"
+    decision: str
+    ts: datetime = Field(default_factory=_now)
+
+
+class PermissionDeniedEvent(BaseModel):
+    type: Literal["permission.denied"] = "permission.denied"
+    run_id: str
+    tool_use_id: str
+    # "deny_once" | "always_deny" | "timeout"
+    decision: str
+    ts: datetime = Field(default_factory=_now)
+
+
 # 根据 type 字段决定事件类型的判别联合
 Event = Annotated[
     CoreStartedEvent
@@ -171,6 +200,9 @@ Event = Annotated[
     | SessionMessageReceivedEvent
     | SessionResumedEvent
     | SessionWaitingForInputEvent
-    | SessionClosedEvent,
+    | SessionClosedEvent
+    | PermissionRequestedEvent
+    | PermissionGrantedEvent
+    | PermissionDeniedEvent,
     Discriminator("type"),
 ]

@@ -10,6 +10,8 @@ from shiwarcode.core.bus.commands import (
     Command,
     EventSubscribeCommand,
     EventSubscribeResult,
+    PermissionRespondCommand,
+    PermissionRespondResult,
     PingCommand,
     PongResult,
     SessionCloseCommand,
@@ -176,6 +178,35 @@ def test_session_close_models() -> None:
         SessionCloseResult(status="done")  # type: ignore[arg-type]
 
 
+def test_permission_respond_command_roundtrip() -> None:
+    cmd = PermissionRespondCommand(tool_use_id="t1", decision="always_allow")
+    cmd2 = PermissionRespondCommand.model_validate_json(cmd.model_dump_json())
+    assert cmd2.type == "permission.respond"
+    assert cmd2.tool_use_id == "t1"
+    assert cmd2.decision == "always_allow"
+
+    result = PermissionRespondResult()
+    assert result.ok is True
+    assert PermissionRespondResult.model_validate_json(result.model_dump_json()) == result
+
+
+@pytest.mark.parametrize(
+    "decision", ["allow_once", "always_allow", "deny_once", "always_deny"]
+)
+def test_permission_respond_accepts_all_decisions(decision: str) -> None:
+    cmd = PermissionRespondCommand.model_validate(
+        {"tool_use_id": "t1", "decision": decision}
+    )
+    assert cmd.decision == decision
+
+
+def test_permission_respond_rejects_invalid_decision() -> None:
+    with pytest.raises(ValidationError):
+        PermissionRespondCommand.model_validate(
+            {"tool_use_id": "t1", "decision": "maybe"}
+        )
+
+
 @pytest.mark.parametrize(
     "payload,expected",
     [
@@ -188,6 +219,10 @@ def test_session_close_models() -> None:
         ),
         ({"type": "session.get_history", "session_id": "s1"}, SessionGetHistoryCommand),
         ({"type": "session.close", "session_id": "s1"}, SessionCloseCommand),
+        (
+            {"type": "permission.respond", "tool_use_id": "t1", "decision": "deny_once"},
+            PermissionRespondCommand,
+        ),
     ],
 )
 def test_command_union_dispatches_new_types(
