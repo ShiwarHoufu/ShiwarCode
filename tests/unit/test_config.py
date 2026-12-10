@@ -20,7 +20,9 @@ def write_env(path: Path, text: str) -> Path:
     return path
 
 
-def test_defaults() -> None:
+def test_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    # isolated_env 会注入策略文件路径；这里要看真正的字段默认值
+    monkeypatch.delenv("SHIWAR_PERMISSION_POLICY_FILE", raising=False)
     s = Settings()
     assert s.host == "127.0.0.1"
     assert s.port == 7438
@@ -33,6 +35,8 @@ def test_defaults() -> None:
     assert s.trace_enabled is True
     assert s.trace_file == "~/.shiwar/traces/core.jsonl"
     assert s.trace_include_llm_payload is True
+    assert s.permission_timeout_s == 60.0
+    assert s.permission_policy_file == "~/.shiwar/policy.toml"
 
 
 def test_toml_overrides_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -175,6 +179,40 @@ def test_trace_settings_from_toml(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
 
 def test_invalid_trace_enabled_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SHIWAR_TRACE_ENABLED", "maybe")
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_permission_settings_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_PERMISSION_TIMEOUT_S", "2.5")
+    monkeypatch.setenv("SHIWAR_PERMISSION_POLICY_FILE", "/tmp/policy.toml")
+    s = Settings()
+    assert s.permission_timeout_s == 2.5
+    assert s.permission_policy_file == "/tmp/policy.toml"
+
+
+def test_permission_settings_from_toml(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # 环境变量优先级高于 TOML；先清掉 isolated_env 注入的值
+    monkeypatch.delenv("SHIWAR_PERMISSION_POLICY_FILE", raising=False)
+    toml = 'permission_timeout_s = 1.5\npermission_policy_file = "policy.toml"\n'
+    use_toml(monkeypatch, tmp_path / "config.toml", toml)
+    s = Settings()
+    assert s.permission_timeout_s == 1.5
+    assert s.permission_policy_file == "policy.toml"
+
+
+def test_permission_timeout_zero_means_no_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_PERMISSION_TIMEOUT_S", "0")
+    assert Settings().permission_timeout_s == 0.0
+
+
+@pytest.mark.parametrize("value", ["-1", "abc"])
+def test_invalid_permission_timeout_raises(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("SHIWAR_PERMISSION_TIMEOUT_S", value)
     with pytest.raises(ValidationError):
         Settings()
 

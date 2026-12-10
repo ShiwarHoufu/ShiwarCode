@@ -17,6 +17,8 @@ from shiwarcode.core.bus.commands import (
     AgentRunResult,
     EventSubscribeCommand,
     EventSubscribeResult,
+    PermissionRespondCommand,
+    PermissionRespondResult,
     PingCommand,
     PongResult,
     SessionCloseCommand,
@@ -40,6 +42,7 @@ from shiwarcode.core.bus.events import RunFinishedEvent
 from shiwarcode.core.config import Settings, get_config
 from shiwarcode.core.llm.base import LLMProvider
 from shiwarcode.core.logging_setup import setup_logging
+from shiwarcode.core.permissions.manager import PermissionManager
 from shiwarcode.core.runner import AgentRunner
 from shiwarcode.core.runs import events_file, new_run_id
 from shiwarcode.core.session import SESSIONS_DIR, SessionManager, SessionStore
@@ -69,6 +72,8 @@ class CoreApp:
         self._trace: TraceWriter | None = None
         # 会话管理器也只在 run() 里创建：它依赖 config / provider / trace
         self._sessions: SessionManager | None = None
+        # 权限管理器同样在 run() 里创建：它依赖 config 里的超时和策略文件路径
+        self._permissions: PermissionManager | None = None
         # 全局单 run：事件还没有 run 级 scope，并发 run 会在客户端交错
         self._run_active = False
         self._running_tasks: set[asyncio.Task[Any]] = set()
@@ -204,11 +209,27 @@ class CoreApp:
         messages = await self._require_sessions().get_history(cmd.session_id)
         return SessionGetHistoryResult(messages=messages)
 
-    # 关闭会话
+    # 接收客户端权限审批响应，resolve 对应挂起的 Future
+    async def _permission_respond_handler(
+        self, params: dict[str, Any], writer: asyncio.StreamWriter
+    ) -> PermissionRespondResult:
+        cmd = PermissionRespondCommand.model_validate(params)
+        if self._permissions is None:
+            logger.error("permission.respond: PermissionManager not initialized")
+            return PermissionRespondResult(ok=False)
+        logger.info(
+            "permission.respond tool_use_id=%s decision=%s", cmd.tool_use_id, cmd.decision
+        )
+        self._permissions.respond(cmd.tool_use_id, cmd.decision)
+        return PermissionRespondResult()
+
+    # 关闭会话；先把该会话挂起的审批拒掉，避免 run 卡到超时
     async def _session_close_handler(
         self, params: dict[str, Any], writer: asyncio.StreamWriter
     ) -> SessionCloseResult:
         cmd = SessionCloseCommand.model_validate(params)
+        if self._permissions is not None:
+            self._permissions.cancel_session(cmd.session_id)
         await self._require_sessions().close(cmd.session_id)
         return SessionCloseResult(status="closed")
 
@@ -284,11 +305,26 @@ class CoreApp:
             self._bus.subscribe(self._trace_event_handler)
             self._broadcaster.set_trace(self._trace)  # 广播时也记一条 push
 
-        # 会话管理器：每次 run 现造一个 AgentRunner，共享同一条总线和 trace
+        # 权限管理器：全局唯一，session 缓存按 session_id 区分，持久化策略启动时加载一次
+        self._permissions = PermissionManager(
+            policy_file=Path(config.permission_policy_file).expanduser(),
+            timeout_s=config.permission_timeout_s,
+        )
+        logger.info(
+            "permission: timeout_s=%.1f policy_file=%s",
+            config.permission_timeout_s,
+            config.permission_policy_file,
+        )
+
+        # 会话管理器：每次 run 现造一个 AgentRunner，共享同一条总线、trace 和权限管理器
         self._sessions = SessionManager(
             SessionStore(SESSIONS_DIR),
             runner_factory=lambda: AgentRunner(
-                config, bus=self._bus, provider=self._provider, trace=self._trace
+                config,
+                bus=self._bus,
+                provider=self._provider,
+                trace=self._trace,
+                permission_manager=self._permissions,
             ),
             bus=self._bus,
         )
@@ -307,6 +343,7 @@ class CoreApp:
         server.register("session.send_message", self._session_send_handler)
         server.register("session.get_history", self._session_history_handler)
         server.register("session.close", self._session_close_handler)
+        server.register("permission.respond", self._permission_respond_handler)
 
         addr = await server.start()
         logger.info("shiwar-core %s listening addr=%s", shiwarcode.__version__, addr)

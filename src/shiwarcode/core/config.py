@@ -38,6 +38,10 @@ class Settings(BaseSettings):
     # 关掉后 LLM 层只记条数 / stop_reason / usage，不记完整 messages 和工具结果
     trace_include_llm_payload: bool = True
 
+    # ---- 工具权限审批 ----
+    permission_timeout_s: float = Field(default=60.0, ge=0)  # 0 = 不超时
+    permission_policy_file: str = "~/.shiwar/policy.toml"
+
     # 声明配置来源优先级：构造参数 > 环境变量 > .env > TOML > 字段默认值
     @classmethod
     def settings_customise_sources(

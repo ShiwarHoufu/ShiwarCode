@@ -11,10 +11,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic import SecretStr
+from pydantic import BaseModel, SecretStr
 
 from shiwarcode.core.app import CoreApp
 from shiwarcode.core.bus.event_bus import EventBus
+from shiwarcode.core.bus.events import PermissionRequestedEvent
 from shiwarcode.core.config import Settings
 from shiwarcode.core.llm.base import LLMProvider
 from shiwarcode.core.llm.types import LlmResponse
@@ -27,6 +28,8 @@ def isolated_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
         if name.startswith("SHIWAR_"):
             monkeypatch.delenv(name)
     monkeypatch.setenv("SHIWAR_CONFIG", str(tmp_path / "missing.toml"))
+    # 持久化审批策略绝不能写到开发者真实 home
+    monkeypatch.setenv("SHIWAR_PERMISSION_POLICY_FILE", str(tmp_path / "policy.toml"))
     monkeypatch.chdir(tmp_path)
     return tmp_path
 
@@ -49,6 +52,7 @@ def daemon_env(port: int, tmp_path: Path) -> dict[str, str]:
         SHIWAR_LOG_LEVEL="WARNING",
         SHIWAR_CONFIG=str(tmp_path / "nope.toml"),
         SHIWAR_TRACE_ENABLED="false",  # 跑测试不要往 ~/.shiwar/traces 里堆记录
+        SHIWAR_PERMISSION_POLICY_FILE=str(tmp_path / "policy.toml"),
     )
     return env
 
@@ -176,14 +180,27 @@ def end_turn(text: str = "done") -> LlmResponse:
 
 
 # 进程内 CoreApp 的配置：固定 host/port、不写日志文件、关掉 trace、带一个假的 API key（过前置校验）
-def core_app_config(port: int) -> Settings:
-    return Settings(
-        host="127.0.0.1",
-        port=port,
-        log_file="",
-        trace_enabled=False,
-        deepseek_api_key=SecretStr("test-key"),
-    )
+# overrides 用于按用例覆盖 permission_timeout_s / permission_policy_file 等字段
+def core_app_config(port: int, **overrides: Any) -> Settings:
+    values: dict[str, Any] = {
+        "host": "127.0.0.1",
+        "port": port,
+        "log_file": "",
+        "trace_enabled": False,
+        "deepseek_api_key": SecretStr("test-key"),
+    }
+    values.update(overrides)
+    return Settings(**values)
+
+
+# 在进程内 CoreApp 的 bus 上自动回答审批请求（测试里没有 UI）
+def auto_approve(app: CoreApp, decision: str = "allow_once") -> None:
+    async def handle(event: BaseModel) -> None:
+        if isinstance(event, PermissionRequestedEvent):
+            assert app._permissions is not None
+            app._permissions.respond(event.tool_use_id, decision)
+
+    app._bus.subscribe(handle)
 
 
 # 在当前事件循环里起一个真实的 CoreApp，就绪后 yield (app, host, port)，离开时 cancel 掉

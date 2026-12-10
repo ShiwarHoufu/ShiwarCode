@@ -5,6 +5,7 @@ from shiwarcode.core.bus.event_bus import EventBus
 from shiwarcode.core.bus.events import StepFinishedEvent, StepStartedEvent
 from shiwarcode.core.context import ExecutionContext
 from shiwarcode.core.llm.base import DEFAULT_SYSTEM_PROMPT, LLMProvider
+from shiwarcode.core.permissions.manager import PermissionManager
 from shiwarcode.core.tools.invocation import invoke_tool
 from shiwarcode.core.tools.registry import ToolRegistry
 
@@ -12,11 +13,21 @@ logger = logging.getLogger(__name__)
 
 
 class AgentLoop:
-    # 初始化循环所需的三个依赖：LLM provider、工具注册表、事件总线
-    def __init__(self, provider: LLMProvider, registry: ToolRegistry, bus: EventBus) -> None:
+    # 初始化循环依赖：LLM provider、工具注册表、事件总线，以及可选的权限管理器和 session ID
+    def __init__(
+        self,
+        provider: LLMProvider,
+        registry: ToolRegistry,
+        bus: EventBus,
+        *,
+        permission_manager: PermissionManager | None = None,
+        session_id: str = "",
+    ) -> None:
         self._provider = provider
         self._registry = registry
         self._bus = bus
+        self._permission_manager = permission_manager
+        self._session_id = session_id
 
     # 驱动 plan→act→observe 循环直到上下文终止；CancelledError 向上传播
     async def run(self, context: ExecutionContext) -> None:
@@ -59,7 +70,12 @@ class AgentLoop:
         if response.stop_reason == "tool_use":
             for tool_call in response.tool_calls:
                 result = await invoke_tool(
-                    self._registry, tool_call, self._bus, context.run_id
+                    self._registry,
+                    tool_call,
+                    self._bus,
+                    context.run_id,
+                    permission_manager=self._permission_manager,
+                    session_id=self._session_id,
                 )
                 context.add_tool_result(tool_call.id, result.content, is_error=result.is_error)
 

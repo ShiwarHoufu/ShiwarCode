@@ -8,7 +8,7 @@ from pydantic import BaseModel
 
 from shiwarcode.core.bus.events import RunFinishedEvent
 from shiwarcode.core.llm.types import LlmResponse, ToolCallBlock
-from tests.conftest import MockProvider, end_turn, running_core_app
+from tests.conftest import MockProvider, auto_approve, end_turn, running_core_app
 
 pytestmark = pytest.mark.usefixtures("isolated_env")
 
@@ -75,6 +75,8 @@ async def test_tool_chain_runs_for_real(free_port: int, tmp_path: Path) -> None:
     async with running_core_app(provider, port=free_port) as (app, host, port):
         collector = _Collector()
         app._bus.subscribe(collector.handle)
+        # write_file / bash 默认需要审批；测试里没有 UI，直接在总线上回答
+        auto_approve(app)
 
         resp = await _call(host, port, "agent.run", {"type": "agent.run", "goal": "chain"})
         assert "error" not in resp, resp
@@ -88,6 +90,8 @@ async def test_tool_chain_runs_for_real(free_port: int, tmp_path: Path) -> None:
         "run.started",
         "step.started",
         "tool.call_started",
+        "permission.requested",
+        "permission.granted",
         "tool.call_finished",
         "step.finished",
         "step.started",
@@ -96,6 +100,8 @@ async def test_tool_chain_runs_for_real(free_port: int, tmp_path: Path) -> None:
         "step.finished",
         "step.started",
         "tool.call_started",
+        "permission.requested",
+        "permission.granted",
         "tool.call_finished",
         "step.finished",
         "step.started",

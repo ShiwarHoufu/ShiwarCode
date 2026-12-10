@@ -9,6 +9,7 @@ from shiwarcode.core.context import ExecutionContext
 from shiwarcode.core.llm.base import LLMProvider
 from shiwarcode.core.llm.provider import DeepSeekProvider
 from shiwarcode.core.loop import AgentLoop
+from shiwarcode.core.permissions.manager import PermissionManager
 from shiwarcode.core.runs import RUNS_DIR, ensure_run_dir, events_file, new_run_id
 from shiwarcode.core.session.model import Session
 from shiwarcode.core.session.store import SessionStore
@@ -40,6 +41,7 @@ class AgentRunner:
         extra_handlers: list[EventHandler] | None = None,
         runs_dir: Path | None = None,
         trace: TraceWriter | None = None,
+        permission_manager: PermissionManager | None = None,
     ) -> None:
         self._config = config
         self._bus = bus
@@ -47,6 +49,7 @@ class AgentRunner:
         self._extra_handlers: list[EventHandler] = list(extra_handlers or [])
         self._runs_dir = runs_dir or RUNS_DIR
         self._trace = trace
+        self._permission_manager = permission_manager
 
     # 用配置里的模型和 API key 构造 DeepSeek provider
     def _build_provider(self) -> DeepSeekProvider:
@@ -121,7 +124,13 @@ class AgentRunner:
             store=store,
             run_id=run_id,
         )
-        loop = AgentLoop(provider, registry, bus)
+        loop = AgentLoop(
+            provider,
+            registry,
+            bus,
+            permission_manager=self._permission_manager,
+            session_id=session.id if session is not None else "",
+        )
 
         context = ExecutionContext(
             run_id=run_id,

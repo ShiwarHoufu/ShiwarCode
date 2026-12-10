@@ -73,7 +73,8 @@ async def invoke_tool(
             bus, run_id, tool_call, "runtime_error", f"unknown tool: {tool_call.name}", elapsed()
         )
 
-    # 参数校验放在权限检查和执行之前：坏参数不弹审批
+    # 参数校验：
+    # 放在权限检查和执行之前：坏参数不弹审批
     if tool.params_model is not None:
         try:
             tool.params_model.model_validate(dict(tool_call.input))
@@ -93,7 +94,8 @@ async def invoke_tool(
                 elapsed(),
             )
 
-    # 权限检查在参数校验之后、执行之前；只做一次，重试不会重新弹审批
+    # 权限检查：
+    # 放在参数校验之后、执行之前；只做一次，重试不会重新弹审批
     if permission_manager is not None:
         params = dict(tool_call.input)
 
@@ -150,6 +152,7 @@ async def invoke_tool(
     error_type: ToolErrorType = "runtime_error"
     error_message = ""
 
+    # 执行。（重试循环）
     for attempt in range(1, _MAX_RETRIES + 2):
         try:
             result = await asyncio.wait_for(
