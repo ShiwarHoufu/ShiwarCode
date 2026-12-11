@@ -4,6 +4,7 @@ from pathlib import Path
 from shiwarcode.core.bus.event_bus import EventBus, EventHandler
 from shiwarcode.core.bus.events import RunFinishedEvent, RunStartedEvent
 from shiwarcode.core.bus.writer import EventWriter
+from shiwarcode.core.compact.compactor import Compactor
 from shiwarcode.core.config import Settings
 from shiwarcode.core.context import ExecutionContext
 from shiwarcode.core.llm.base import LLMProvider
@@ -126,11 +127,36 @@ class AgentRunner:
             store=store,
             run_id=run_id,
         )
+
+        # 收尾时只追加基线之后的消息；如果发生压缩，会更新该基线
+        persisted_upto = prefill_len
+
+        def on_compacted(new_len: int) -> None:
+            nonlocal persisted_upto
+            persisted_upto = new_len
+
+        session_dir = (
+            store.session_dir(session.id)
+            if session is not None and store is not None
+            else run_path
+        )
+        compactor = Compactor(
+            bus,
+            store=store if session is not None else None,
+            session_id=session.id if session is not None else "",
+            summary_dir=session_dir,
+            on_persisted=on_compacted,
+            tool_result_limit=self._config.compact_tool_result_limit,
+            tool_result_keep=self._config.compact_tool_result_keep,
+        )
+
         loop = AgentLoop(
             provider,
             registry,
             bus,
             permission_manager=self._permission_manager,
+            compactor=compactor,
+            compact_threshold=self._config.compact_auto_threshold,
             session_id=session.id if session is not None else "",
         )
 
@@ -173,9 +199,10 @@ class AgentRunner:
             for handler in (*self._extra_handlers, *added):
                 bus.unsubscribe(handler)
 
-        # 只回写本轮新增的消息；失败/取消的轮次也写，下一次读的时候会修复孤儿 tool block
+        # 回写本轮新增的消息；失败/取消的轮次也写，下一次读的时候会修复孤儿 tool block
+        # 若中途压缩过，persisted_upto 已改为摘要对的长度
         if session is not None and store is not None:
-            store.append_messages(session.id, context.messages[prefill_len:], run_id=run_id)
+            store.append_messages(session.id, context.messages[persisted_upto:], run_id=run_id)
 
         if cancelled is not None:  # 收尾（run.finished 落盘）之后再把取消抛出去
             raise cancelled

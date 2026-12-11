@@ -7,7 +7,7 @@ from pydantic import BaseModel
 from shiwarcode.core.bus.event_bus import EventBus
 from shiwarcode.core.context import ExecutionContext
 from shiwarcode.core.llm.base import DEFAULT_SYSTEM_PROMPT
-from shiwarcode.core.llm.types import LlmResponse, ToolCallBlock
+from shiwarcode.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
 from shiwarcode.core.loop import AgentLoop
 from shiwarcode.core.tools.base import BaseTool, ToolResult
 from shiwarcode.core.tools.registry import ToolRegistry
@@ -124,6 +124,31 @@ def _names(events: list[BaseModel]) -> list[str]:
 
 def _tool_use(*tool_calls: ToolCallBlock) -> LlmResponse:
     return LlmResponse(stop_reason="tool_use", tool_calls=list(tool_calls))
+
+
+# 带上下文占用率的 tool_use 响应，用于触发自动压缩
+def _tool_use_with_pct(pct: float = 0.9) -> LlmResponse:
+    return LlmResponse(
+        stop_reason="tool_use",
+        tool_calls=[_tc()],
+        usage=UsageStats(input_tokens=900, output_tokens=10, context_pct=pct),
+    )
+
+
+# 记录调用并把 messages 换成摘要对的假压缩器
+class _RecordingCompactor:
+    def __init__(self, fail: bool = False) -> None:
+        self.contexts: list[ExecutionContext] = []
+        self.fail = fail
+
+    async def compact(self, context: ExecutionContext, provider: Any) -> None:
+        self.contexts.append(context)
+        if self.fail:
+            raise RuntimeError("compact failed")
+        context.messages = [
+            {"role": "user", "content": "SUMMARY"},
+            {"role": "assistant", "content": "ack"},
+        ]
 
 
 def _end_turn(text: str = "done") -> LlmResponse:
@@ -301,6 +326,79 @@ async def test_provider_receives_session_notes_in_system_prompt() -> None:
     assert system.startswith(DEFAULT_SYSTEM_PROMPT)
     assert "## Session Notes" in system
     assert "Python 3.12" in system
+
+
+# 工具结果之后、run 继续时，达到阈值触发压缩；下一次调用看到摘要对
+async def test_auto_compaction_runs_after_tool_results() -> None:
+    provider = _MockProvider([_tool_use_with_pct(0.9), _end_turn()])
+    compactor = _RecordingCompactor()
+    loop = AgentLoop(
+        provider,
+        _registry(_EchoTool()),
+        EventBus(),
+        compactor=compactor,
+        compact_threshold=0.8,
+    )
+    ctx = _ctx()
+    await loop.run(ctx)
+
+    assert len(compactor.contexts) == 1
+    assert ctx.status == "success"
+    assert ctx.step == 2
+    assert provider.calls[1]["messages"] == [
+        {"role": "user", "content": "SUMMARY"},
+        {"role": "assistant", "content": "ack"},
+    ]
+
+
+# 阈值关闭或占用率不够时不触发
+@pytest.mark.parametrize(("pct", "threshold"), [(0.5, 0.8), (0.9, 0.0)])
+async def test_auto_compaction_not_triggered(pct: float, threshold: float) -> None:
+    provider = _MockProvider([_tool_use_with_pct(pct), _end_turn()])
+    compactor = _RecordingCompactor()
+    loop = AgentLoop(
+        provider,
+        _registry(_EchoTool()),
+        EventBus(),
+        compactor=compactor,
+        compact_threshold=threshold,
+    )
+    await loop.run(_ctx())
+    assert compactor.contexts == []
+
+
+# 没有 usage 信息时不触发
+async def test_auto_compaction_requires_usage() -> None:
+    provider = _MockProvider([_tool_use(_tc()), _end_turn()])
+    compactor = _RecordingCompactor()
+    loop = AgentLoop(
+        provider,
+        _registry(_EchoTool()),
+        EventBus(),
+        compactor=compactor,
+        compact_threshold=0.8,
+    )
+    await loop.run(_ctx())
+    assert compactor.contexts == []
+
+
+# 压缩器抛异常不打断 run
+async def test_compactor_exception_does_not_break_run() -> None:
+    provider = _MockProvider([_tool_use_with_pct(0.9), _end_turn()])
+    compactor = _RecordingCompactor(fail=True)
+    loop = AgentLoop(
+        provider,
+        _registry(_EchoTool()),
+        EventBus(),
+        compactor=compactor,
+        compact_threshold=0.8,
+    )
+    ctx = _ctx()
+    await loop.run(ctx)
+
+    assert len(compactor.contexts) == 1
+    assert ctx.status == "success"
+    assert ctx.step == 2
 
 
 # 每一步调用都带上当前步号

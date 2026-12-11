@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from shiwarcode.core.session.model import Session
 from shiwarcode.core.session.store import SessionStore
 
@@ -245,6 +247,66 @@ def test_store_uses_configured_truncation_limits(tmp_path: Path) -> None:
     content = messages[1]["content"][0]["content"]
     assert content.startswith("z" * 20)
     assert "480 chars omitted" in content
+
+
+# write_compacted 原子重写 thread，并把旧文件复制成 .bak
+def test_write_compacted_rewrites_thread_and_keeps_backup(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    store.append_message("sess-1", "user", "old question", run_id="run-1")
+    store.append_message("sess-1", "assistant", "old answer", run_id="run-1")
+
+    messages = [
+        {"role": "user", "content": "summary"},
+        {"role": "assistant", "content": "ack"},
+    ]
+    backup = store.write_compacted("sess-1", messages, run_id="run-2")
+
+    assert backup is not None
+    assert backup.exists()
+    backup_rows = [
+        json.loads(line) for line in backup.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [row["content"] for row in backup_rows] == ["old question", "old answer"]
+
+    path = tmp_path / "sess-1" / "thread.jsonl"
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert [row["role"] for row in rows] == ["user", "assistant"]
+    assert [row["content"] for row in rows] == ["summary", "ack"]
+    assert all(row["compacted"] is True for row in rows)
+    assert all(row["run_id"] == "run-2" for row in rows)
+    assert store.read_messages("sess-1") == messages
+    assert not (tmp_path / "sess-1" / "thread.jsonl.tmp").exists()
+
+
+# session 目录不存在时也能写入
+def test_write_compacted_creates_session_dir(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    backup = store.write_compacted(
+        "new-sid", [{"role": "user", "content": "summary"}]
+    )
+    assert backup is None  # 原来没有 thread，无需备份
+    assert (tmp_path / "new-sid" / "thread.jsonl").is_file()
+
+
+# 替换失败时原 thread 保持不变，也不残留临时文件
+def test_write_compacted_failure_keeps_original_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SessionStore(tmp_path)
+    store.append_message("sess-1", "user", "old", run_id="run-1")
+    path = tmp_path / "sess-1" / "thread.jsonl"
+    before = path.read_text(encoding="utf-8")
+
+    def boom(src: str, dst: str) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr("shiwarcode.core.session.store.os.replace", boom)
+
+    with pytest.raises(OSError):
+        store.write_compacted("sess-1", [{"role": "user", "content": "new"}])
+
+    assert path.read_text(encoding="utf-8") == before
+    assert not (tmp_path / "sess-1" / "thread.jsonl.tmp").exists()
 
 
 # notes.md 不存在时读为空，追加后能读到内容与 run_id

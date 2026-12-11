@@ -1,5 +1,7 @@
 import json
 import logging
+import os
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,11 @@ MessageContent = str | list[dict[str, Any]]
 # 返回当前 UTC 时间的 ISO 8601 字符串
 def _now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+# 返回适合放进文件名的 UTC 时间戳（含微秒，避免同一秒内重名）
+def _file_ts() -> str:
+    return datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
 
 
 class SessionStore:
@@ -164,6 +171,43 @@ class SessionStore:
                 repaired.append({"role": msg["role"], "content": blocks})
         logger.warning("repaired orphan tool blocks in thread")
         return repaired
+
+    # 用压缩后的消息对原子重写 thread.jsonl
+    # 原文件复制为 thread_<ts>.jsonl.bak
+    def write_compacted(
+        self,
+        sid: str,
+        messages: list[dict[str, Any]],
+        *,
+        run_id: str | None = None,
+    ) -> Path | None:
+        path = self.session_dir(sid)
+        path.mkdir(parents=True, exist_ok=True)
+        target = path / "thread.jsonl"
+        tmp = path / "thread.jsonl.tmp"
+
+        try:
+            with tmp.open("w", encoding="utf-8") as f:
+                for msg in messages:
+                    row: dict[str, Any] = {
+                        "ts": _now(),
+                        "role": msg["role"],
+                        "content": msg["content"],
+                        "compacted": True,
+                    }
+                    if run_id is not None:
+                        row["run_id"] = run_id
+                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+            backup: Path | None = None
+            if target.exists():
+                backup = path / f"thread_{_file_ts()}.jsonl.bak"
+                shutil.copy2(target, backup)
+
+            os.replace(tmp, target)
+            return backup
+        finally:
+            tmp.unlink(missing_ok=True)
 
     # 读取 notes.md 全文；文件不存在时返回空字符串
     def read_notes(self, sid: str) -> str:

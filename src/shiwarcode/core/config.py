@@ -44,9 +44,10 @@ class Settings(BaseSettings):
     permission_timeout_s: float = Field(default=60.0, ge=0)  # 0 = 不超时
     permission_policy_file: str = "~/.shiwar/policy.toml"
 
-    # ---- 上下文预算（L1 工具结果截断）----
+    # ---- 上下文预算与压缩 ----
     compact_tool_result_limit: int = Field(default=8_000, ge=1)  # 超过则截断
     compact_tool_result_keep: int = Field(default=4_000, ge=1)  # 截断后保留的前缀
+    compact_auto_threshold: float = Field(default=0.85, ge=0.0, le=1.0)  # 0 = 关闭自动压缩
 
     # ---- 分层记忆 ----
     global_context_file: str = "~/.shiwar/context.md"  # 全局记忆：跨项目、跨会话

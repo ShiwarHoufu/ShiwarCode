@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from shiwarcode.core.bus.event_bus import EventBus
 from shiwarcode.core.bus.events import RunStartedEvent
 from shiwarcode.core.config import Settings
-from shiwarcode.core.llm.types import LlmResponse, ToolCallBlock
+from shiwarcode.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
 from shiwarcode.core.runner import AgentRunner
 from shiwarcode.core.session.model import Session, SessionMode
 from shiwarcode.core.session.store import SessionStore
@@ -107,6 +107,19 @@ def _read_file(path: str) -> LlmResponse:
         content=[{"type": "tool_use", "id": "t1", "name": "read_file", "input": {"path": path}}],
         tool_calls=[ToolCallBlock(id="t1", name="read_file", input={"path": path})],
     )
+
+
+# 带高上下文占用率的工具调用，用于触发自动压缩
+def _read_file_with_pct(path: str = "a.txt", pct: float = 0.9) -> LlmResponse:
+    response = _read_file(path)
+    response.usage = UsageStats(
+        input_tokens=900, output_tokens=10, context_pct=pct
+    )
+    return response
+
+
+def _summary(text: str) -> LlmResponse:
+    return LlmResponse(stop_reason="end_turn", text=text)
 
 
 # 读取 runs_dir 下唯一的一份 events.jsonl
@@ -437,6 +450,138 @@ async def test_session_run_can_call_note_save(tmp_path: Path) -> None:
     notes = store.read_notes(session.id)
     assert "Use Python 3.12" in notes
     assert "run-1" in notes
+
+
+# 自动压缩落盘后，收尾只追加压缩之后的新消息，不重复写摘要、不丢历史
+async def test_auto_compaction_persists_and_only_appends_after_baseline(
+    tmp_path: Path,
+) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    session = _session()
+    store.write_meta(session)
+    store.append_message(session.id, "user", "g")
+    (tmp_path / "a.txt").write_text("hello", encoding="utf-8")
+
+    provider = _MockProvider(
+        [
+            _read_file_with_pct("a.txt", 0.9),
+            _summary("HANDOFF"),
+            _end_turn("done"),
+        ]
+    )
+    runner = AgentRunner(
+        Settings(compact_auto_threshold=0.5),
+        provider=provider,
+        runs_dir=tmp_path / "runs",
+    )
+    await runner.run("g", run_id="run-1", session=session, store=store)
+
+    assert store.read_messages(session.id) == [
+        {"role": "user", "content": "HANDOFF"},
+        {
+            "role": "assistant",
+            "content": "Understood, I'll continue from this summary.",
+        },
+        {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
+    ]
+
+    backups = list(store.session_dir(session.id).glob("thread_*.jsonl.bak"))
+    assert len(backups) == 1
+    backup_rows = [
+        json.loads(line) for line in backups[0].read_text(encoding="utf-8").splitlines()
+    ]
+    assert [row["content"] for row in backup_rows] == ["g"]
+
+    summaries = list(store.session_dir(session.id).glob("summary_*.md"))
+    assert len(summaries) == 1
+    assert summaries[0].read_text(encoding="utf-8") == "HANDOFF"
+
+    events = _events_jsonl(tmp_path / "runs")
+    assert "context.compacted" in _types(events)
+    compacted = next(e for e in events if e["type"] == "context.compacted")
+    assert compacted["session_id"] == session.id
+    assert compacted["run_id"] == "run-1"
+    assert compacted["trigger"] == "auto"
+
+
+# 一次 run 内连续压缩两次：thread 只保留最后一次摘要 + 之后的新消息
+async def test_two_auto_compactions_keep_only_latest_summary(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    session = _session()
+    store.write_meta(session)
+    store.append_message(session.id, "user", "g")
+    (tmp_path / "a.txt").write_text("hello", encoding="utf-8")
+
+    provider = _MockProvider(
+        [
+            _read_file_with_pct("a.txt", 0.9),
+            _summary("SUMMARY-1"),
+            _read_file_with_pct("a.txt", 0.9),
+            _summary("SUMMARY-2"),
+            _end_turn("done"),
+        ]
+    )
+    runner = AgentRunner(
+        Settings(compact_auto_threshold=0.5),
+        provider=provider,
+        runs_dir=tmp_path / "runs",
+    )
+    await runner.run("g", run_id="run-1", session=session, store=store)
+
+    assert store.read_messages(session.id) == [
+        {"role": "user", "content": "SUMMARY-2"},
+        {
+            "role": "assistant",
+            "content": "Understood, I'll continue from this summary.",
+        },
+        {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
+    ]
+    assert len(list(store.session_dir(session.id).glob("thread_*.jsonl.bak"))) == 2
+    assert len(list(store.session_dir(session.id).glob("summary_*.md"))) == 2
+    events = _events_jsonl(tmp_path / "runs")
+    assert _types(events).count("context.compacted") == 2
+
+
+# 写盘失败时按"没有压缩"处理：完整历史照常回写，不出现摘要
+async def test_auto_compaction_persist_failure_falls_back_to_full_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    session = _session()
+    store.write_meta(session)
+    store.append_message(session.id, "user", "g")
+    (tmp_path / "a.txt").write_text("hello", encoding="utf-8")
+
+    def boom(*args: Any, **kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "write_compacted", boom)
+
+    # 压缩 LLM 调用仍会发生，只是写盘失败；之后 run 继续到下一步
+    provider = _MockProvider(
+        [
+            _read_file_with_pct("a.txt", 0.9),
+            _summary("HANDOFF"),
+            _end_turn("done"),
+        ]
+    )
+    runner = AgentRunner(
+        Settings(compact_auto_threshold=0.5),
+        provider=provider,
+        runs_dir=tmp_path / "runs",
+    )
+    await runner.run("g", run_id="run-1", session=session, store=store)
+
+    messages = store.read_messages(session.id)
+    assert [m["role"] for m in messages] == [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+    ]
+    assert messages[0]["content"] == "g"
+    assert messages[-1]["content"] == [{"type": "text", "text": "done"}]
+    assert "context.compacted" not in _types(_events_jsonl(tmp_path / "runs"))
 
 
 # 会话 run 被取消时不抛错地回写增量；thread 至少保持在本轮 user 消息

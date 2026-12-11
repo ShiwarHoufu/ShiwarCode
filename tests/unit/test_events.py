@@ -5,6 +5,7 @@ import pytest
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from shiwarcode.core.bus.events import (
+    ContextCompactedEvent,
     CoreStartedEvent,
     Event,
     LlmModelSelectedEvent,
@@ -188,6 +189,17 @@ def test_tool_call_finished_event_round_trips_output() -> None:
         ({"type": "session.closed", "session_id": "s1"}, SessionClosedEvent),
         (
             {
+                "type": "context.compacted",
+                "session_id": "s1",
+                "run_id": "r1",
+                "original_tokens": 1000,
+                "summary_tokens": 100,
+                "trigger": "auto",
+            },
+            ContextCompactedEvent,
+        ),
+        (
+            {
                 "type": "permission.requested",
                 "run_id": "r1",
                 "tool_use_id": "t1",
@@ -224,6 +236,37 @@ def test_event_union_dispatches_new_types(
     evt = _EVENT_ADAPTER.validate_python(payload)
     assert isinstance(evt, expected)
     assert isinstance(_EVENT_ADAPTER.validate_json(_EVENT_ADAPTER.dump_json(evt)), expected)
+
+
+# context.compacted 的 token 数、trigger 与时间戳完整往返
+def test_context_compacted_event_roundtrip() -> None:
+    evt = ContextCompactedEvent(
+        session_id="s1",
+        run_id="r1",
+        original_tokens=1000,
+        summary_tokens=100,
+        trigger="manual",
+    )
+    evt2 = ContextCompactedEvent.model_validate_json(evt.model_dump_json())
+    assert evt2 == evt
+    assert evt2.trigger == "manual"
+    assert evt2.ts.tzinfo is not None
+
+
+# 非会话 run / 手动压缩可以不带 session_id / run_id
+def test_context_compacted_optional_ids_default_to_empty() -> None:
+    evt = ContextCompactedEvent(
+        original_tokens=10, summary_tokens=2, trigger="auto"
+    )
+    assert evt.session_id == ""
+    assert evt.run_id == ""
+
+
+def test_context_compacted_rejects_invalid_trigger() -> None:
+    with pytest.raises(ValidationError):
+        ContextCompactedEvent(
+            original_tokens=10, summary_tokens=2, trigger="sometimes"
+        )
 
 
 # 审批请求事件保留完整参数，ts 是 datetime 并随 JSON 往返

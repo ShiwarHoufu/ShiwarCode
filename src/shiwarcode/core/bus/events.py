@@ -155,6 +155,16 @@ class SessionClosedEvent(BaseModel):
     ts: datetime = Field(default_factory=_now)
 
 
+class ContextCompactedEvent(BaseModel):
+    type: Literal["context.compacted"] = "context.compacted"
+    session_id: str = ""  # 非会话 run 为空
+    run_id: str = ""  # 手动压缩为空
+    original_tokens: int
+    summary_tokens: int
+    trigger: Literal["auto", "manual"]
+    ts: datetime = Field(default_factory=_now)
+
+
 class PermissionRequestedEvent(BaseModel):
     type: Literal["permission.requested"] = "permission.requested"
     run_id: str
@@ -202,6 +212,7 @@ Event = Annotated[
     | SessionResumedEvent
     | SessionWaitingForInputEvent
     | SessionClosedEvent
+    | ContextCompactedEvent
     | PermissionRequestedEvent
     | PermissionGrantedEvent
     | PermissionDeniedEvent,

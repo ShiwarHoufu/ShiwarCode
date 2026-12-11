@@ -41,6 +41,7 @@ def test_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.permission_policy_file == "~/.shiwar/policy.toml"
     assert s.compact_tool_result_limit == 8_000
     assert s.compact_tool_result_keep == 4_000
+    assert s.compact_auto_threshold == 0.85
     assert s.global_context_file == "~/.shiwar/context.md"
     assert s.project_context_file == ".shiwar/context.md"
 
@@ -274,6 +275,32 @@ def test_invalid_compact_tool_budget_raises(
     monkeypatch: pytest.MonkeyPatch, name: str, value: str
 ) -> None:
     monkeypatch.setenv(name, value)
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_compact_auto_threshold_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_COMPACT_AUTO_THRESHOLD", "0.6")
+    assert Settings().compact_auto_threshold == 0.6
+
+
+def test_compact_auto_threshold_from_toml(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    use_toml(monkeypatch, tmp_path / "config.toml", "compact_auto_threshold = 0.7\n")
+    assert Settings().compact_auto_threshold == 0.7
+
+
+def test_compact_auto_threshold_zero_disables(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_COMPACT_AUTO_THRESHOLD", "0")
+    assert Settings().compact_auto_threshold == 0.0
+
+
+@pytest.mark.parametrize("value", ["-0.1", "1.1", "abc"])
+def test_invalid_compact_auto_threshold_raises(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("SHIWAR_COMPACT_AUTO_THRESHOLD", value)
     with pytest.raises(ValidationError):
         Settings()
 
