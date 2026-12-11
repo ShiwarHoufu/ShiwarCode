@@ -6,6 +6,7 @@ from textual.containers import VerticalScroll
 from textual.widgets import Label, Static
 
 from shiwarcode.core.bus.events import (
+    ContextCompactedEvent,
     CoreStartedEvent,
     LlmModelSelectedEvent,
     LlmTokenEvent,
@@ -21,6 +22,7 @@ from shiwarcode.core.bus.events import (
     ToolCallFinishedEvent,
     ToolCallStartedEvent,
 )
+from shiwarcode.core.transport.socket_client import IpcError
 from shiwarcode.tui.app import ShiwarTuiApp
 from shiwarcode.tui.widgets import (
     ChatTextArea,
@@ -61,6 +63,13 @@ def _lines(app: ShiwarTuiApp) -> list[str]:
 
 def _tool_blocks(app: ShiwarTuiApp) -> list[ToolCallBlock]:
     return [c for c in _children(app) if isinstance(c, ToolCallBlock)]
+
+
+# 状态栏文本
+def _header(app: ShiwarTuiApp) -> Text:
+    content = app.query_one("#status", Label).content
+    assert isinstance(content, Text)
+    return content
 
 
 def _summary(block: ToolCallBlock) -> str:
@@ -113,6 +122,72 @@ async def test_each_event_mounts_one_line(free_port: int) -> None:
             "  usage  in=1 out=2 cache_read=3",
             "■ run  success  1 steps",
         ]
+
+
+# usage 事件把 context_pct 画进状态栏；70% 以上用黄色
+async def test_usage_updates_context_pct_in_header(free_port: int) -> None:
+    app = ShiwarTuiApp("127.0.0.1", free_port)
+    async with app.run_test():
+        await app._handle_event(
+            LlmUsageEvent(
+                run_id="r1",
+                input_tokens=720,
+                output_tokens=10,
+                cache_read_input_tokens=0,
+                cache_creation_input_tokens=0,
+                context_pct=0.72,
+            )
+        )
+
+        header = _header(app)
+        assert "ctx:72.0%" in header.plain
+        span = next(s for s in header.spans if "ctx:" in header.plain[s.start : s.end])
+        assert span.style == "yellow"
+
+
+# context.compacted 把占用率归零，自动压缩显示横幅
+async def test_context_compacted_resets_pct_and_shows_banner(free_port: int) -> None:
+    app = ShiwarTuiApp("127.0.0.1", free_port)
+    async with app.run_test():
+        await app._handle_event(
+            LlmUsageEvent(
+                run_id="r1",
+                input_tokens=900,
+                output_tokens=10,
+                cache_read_input_tokens=0,
+                cache_creation_input_tokens=0,
+                context_pct=0.9,
+            )
+        )
+        assert app._last_context_pct == 0.9
+
+        await app._handle_event(
+            ContextCompactedEvent(
+                session_id="s1",
+                run_id="r1",
+                original_tokens=1000,
+                summary_tokens=100,
+                trigger="auto",
+            )
+        )
+
+        assert app._last_context_pct == 0.0
+        assert "ctx:" not in _header(app).plain
+        assert any("context compacted" in line for line in _lines(app))
+
+
+# 手动压缩的结果由 _do_compact 打印，事件不重复加横幅
+async def test_manual_compacted_event_does_not_duplicate_banner(free_port: int) -> None:
+    app = ShiwarTuiApp("127.0.0.1", free_port)
+    async with app.run_test():
+        await app._handle_event(
+            ContextCompactedEvent(
+                original_tokens=1000,
+                summary_tokens=100,
+                trigger="manual",
+            )
+        )
+        assert _lines(app) == []
 
 
 async def test_failed_run_is_red_and_keeps_the_status(free_port: int) -> None:
@@ -431,6 +506,102 @@ async def test_submit_sends_message_and_enters_busy(free_port: int) -> None:
             SessionWaitingForInputEvent(session_id="sess-1", last_run_id="r1")
         )
         assert not app._busy
+
+
+# ---- 手动压缩命令 ----
+
+
+class _CompactArea:
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.disabled = False
+        self.border_title = ""
+
+
+class _CompactEvent:
+    def __init__(self, area: _CompactArea) -> None:
+        self.value = area.text
+        self.text_area = area
+
+
+class _CompactClient:
+    def __init__(self) -> None:
+        self.commands: list[tuple[str, dict[str, Any], float | None]] = []
+
+    async def send_command(
+        self, method: str, params: dict[str, Any], timeout: float | None = 10.0
+    ) -> dict[str, Any]:
+        self.commands.append((method, params, timeout))
+        return {"summary_tokens": 10, "saved_tokens": 90}
+
+
+class _BoomCompactClient:
+    async def send_command(
+        self, method: str, params: dict[str, Any], timeout: float | None = 10.0
+    ) -> dict[str, Any]:
+        raise IpcError(-32020, "compaction failed")
+
+
+# 提交 /compact：发送 session.compact，不发 session.send_message；结束后恢复输入框
+async def test_compact_command_sends_session_compact(free_port: int) -> None:
+    app = ShiwarTuiApp("127.0.0.1", free_port)
+    async with app.run_test():
+        client = _CompactClient()
+        app._client = client  # type: ignore[assignment]
+        app._session_id = "sess-1"
+
+        area = _CompactArea("/compact")
+        await app.on_chat_text_area_submitted(_CompactEvent(area))  # type: ignore[arg-type]
+        await wait_until(lambda: not app._busy)
+
+        assert area.text == ""
+        assert client.commands == [
+            (
+                "session.compact",
+                {
+                    "type": "session.compact",
+                    "session_id": "sess-1",
+                    "focus": "",
+                },
+                None,
+            )
+        ]
+        assert any("summary=10" in line for line in _lines(app))
+        prompt = app.query_one("#prompt", ChatTextArea)
+        assert not prompt.disabled
+
+
+# agent 忙时 /compact 被拒绝，不发命令
+async def test_compact_command_rejected_when_busy(free_port: int) -> None:
+    app = ShiwarTuiApp("127.0.0.1", free_port)
+    async with app.run_test():
+        client = _CompactClient()
+        app._client = client  # type: ignore[assignment]
+        app._session_id = "sess-1"
+        app._busy = True
+
+        await app.on_chat_text_area_submitted(
+            _CompactEvent(_CompactArea("/compact"))  # type: ignore[arg-type]
+        )
+
+        assert client.commands == []
+        assert _lines(app)[-1] == "agent busy or disconnected"
+
+
+# 压缩失败：恢复输入框并显示错误
+async def test_compact_error_restores_input(free_port: int) -> None:
+    app = ShiwarTuiApp("127.0.0.1", free_port)
+    async with app.run_test():
+        app._client = _BoomCompactClient()  # type: ignore[assignment]
+        app._session_id = "sess-1"
+        app._busy = True
+
+        await app._do_compact()
+
+        assert not app._busy
+        prompt = app.query_one("#prompt", ChatTextArea)
+        assert not prompt.disabled
+        assert any("compact error" in line for line in _lines(app))
 
 
 # ---- 权限审批 UI ----

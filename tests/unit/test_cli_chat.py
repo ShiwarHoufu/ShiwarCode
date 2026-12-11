@@ -9,7 +9,9 @@ from shiwarcode.cli import main as main_module
 from shiwarcode.cli.commands import chat as chat_module
 from shiwarcode.cli.commands.chat import ChatPrinter, cmd_chat
 from shiwarcode.core.bus.events import (
+    ContextCompactedEvent,
     LlmTokenEvent,
+    LlmUsageEvent,
     PermissionDeniedEvent,
     PermissionRequestedEvent,
     SessionWaitingForInputEvent,
@@ -73,6 +75,8 @@ class _FakeClient:
                     SessionWaitingForInputEvent(session_id="sess-1", last_run_id="run-1")
                 )
             return {"run_id": "run-1"}
+        if method == "session.compact":
+            return {"summary_tokens": 10, "saved_tokens": 90}
         if method == "session.close":
             return {"status": "closed"}
         return {}
@@ -129,6 +133,8 @@ async def test_chat_async_runs_one_turn(
     ]
     assert "session.*" in client.commands[0][1]["topics"]
     assert "permission.*" in client.commands[0][1]["topics"]
+    assert "context.*" in client.commands[0][1]["topics"]
+    assert "llm.usage" in client.commands[0][1]["topics"]
     assert client.commands[1][1]["mode"] == "chat"
     assert client.commands[2][1]["content"] == "hello"
     assert client.commands[2][2] is None  # 长 RPC 不套默认超时
@@ -229,6 +235,63 @@ async def test_chat_rejects_second_message_while_busy(
     assert sends[0][1]["content"] == "first"
 
 
+# /compact 发送 session.compact，不当作聊天消息；打印 token 统计
+async def test_chat_compact_command_sends_session_compact(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _fake_inputs(monkeypatch, "/compact")
+
+    code = await chat_module._chat_async(Settings())
+
+    assert code == 0
+    client = _FakeClient.instances[-1]
+    assert (
+        "session.compact",
+        {"type": "session.compact", "session_id": "sess-1", "focus": ""},
+        None,
+    ) in client.commands
+    assert all(method != "session.send_message" for method, _params, _timeout in client.commands)
+
+    out = capsys.readouterr().out
+    assert "summary=10" in out
+    assert "saved≈90" in out
+
+
+# 有待审批时，/compact 被当作非法决策，不发送压缩命令
+async def test_compact_is_treated_as_invalid_permission_decision(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _FakeClient.permission_request = _permission_request()
+    _fake_inputs(monkeypatch, "do it", "/compact", "n")
+
+    code = await chat_module._chat_async(Settings())
+
+    assert code == 0
+    client = _FakeClient.instances[-1]
+    assert all(method != "session.compact" for method, _params, _timeout in client.commands)
+    responds = [cmd for cmd in client.commands if cmd[0] == "permission.respond"]
+    assert len(responds) == 1
+    assert responds[0][1]["decision"] == "deny_once"
+
+    out = capsys.readouterr().out
+    assert out.count("y=allow once") >= 2
+
+
+# 上一轮还没结束时，/compact 只提示忙碌
+async def test_chat_rejects_compact_while_busy(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _FakeClient.block_send = asyncio.Event()
+    _fake_inputs(monkeypatch, "first", "/compact")
+
+    code = await chat_module._chat_async(Settings())
+
+    assert code == 0
+    client = _FakeClient.instances[-1]
+    assert all(method != "session.compact" for method, _params, _timeout in client.commands)
+    assert "agent is busy" in capsys.readouterr().out
+
+
 # denied 事件（超时 / 断连）清掉 pending 状态
 async def test_printer_clears_pending_on_denied(
     capsys: pytest.CaptureFixture[str],
@@ -256,6 +319,55 @@ async def test_printer_outputs_tokens_and_session_status(
     )
 
     assert capsys.readouterr().out == "hello\n[waiting for input]\n"
+
+
+# usage 行显示 token 和上下文占用率；自动压缩单独打一行
+async def test_printer_prints_usage_and_auto_compaction(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    printer = ChatPrinter()
+
+    await printer.handle(
+        LlmUsageEvent(
+            run_id="r1",
+            input_tokens=720,
+            output_tokens=10,
+            cache_read_input_tokens=0,
+            cache_creation_input_tokens=0,
+            context_pct=0.72,
+        )
+    )
+    await printer.handle(
+        ContextCompactedEvent(
+            session_id="sess-1",
+            run_id="r1",
+            original_tokens=1000,
+            summary_tokens=100,
+            trigger="auto",
+        )
+    )
+
+    out = capsys.readouterr().out
+    assert "[usage] in=720 out=10 ctx=72.0%" in out
+    assert "[compact] context compacted" in out
+    assert "summary=100" in out
+
+
+# 手动压缩的结果由 /compact 命令回包打印，事件不重复加横幅
+async def test_printer_ignores_manual_compaction_banner(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    printer = ChatPrinter()
+
+    await printer.handle(
+        ContextCompactedEvent(
+            original_tokens=10,
+            summary_tokens=2,
+            trigger="manual",
+        )
+    )
+
+    assert capsys.readouterr().out == ""
 
 
 # cmd_chat 只是把 _chat_async 的结果变成退出码

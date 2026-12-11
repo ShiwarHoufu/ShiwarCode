@@ -11,6 +11,7 @@ from textual.widget import Widget
 from textual.widgets import Label, Static
 
 from shiwarcode.core.bus.events import (
+    ContextCompactedEvent,
     LlmTokenEvent,
     LlmUsageEvent,
     PermissionDeniedEvent,
@@ -34,7 +35,15 @@ from shiwarcode.tui.widgets import (
     ToolCallBlock,
 )
 
-_TOPICS = ["session.*", "run.*", "step.*", "tool.*", "llm.*", "permission.*"]
+_TOPICS = [
+    "session.*",
+    "run.*",
+    "step.*",
+    "tool.*",
+    "llm.*",
+    "permission.*",
+    "context.*",
+]
 _RECONNECT_DELAY = 2.0
 
 
@@ -68,6 +77,8 @@ class ShiwarTuiApp(App[None]):
         self._permission_select: PermissionSelect | None = None
         self._session_id: str | None = None
         self._busy = False
+        self._header_state = "connecting"
+        self._last_context_pct: float = 0.0
 
     # 构建界面：顶部状态栏 + 滚动的日志视图 + 底部输入框
     def compose(self) -> ComposeResult:
@@ -90,35 +101,48 @@ class ShiwarTuiApp(App[None]):
         except NoMatches:
             return None
 
-    # 刷新状态栏：连接状态 + 当前 session + run 状态，状态用颜色区分
+    # 刷新状态栏：连接状态 + 当前 session + run 状态 + 上下文占用率
     def _update_header(self, state: str) -> None:
+        self._header_state = state
         try:
             status = self.query_one("#status", Label)
         except NoMatches:
             return
         session = f"  {self._session_id}" if self._session_id else ""
         if state == "not_connected":
-            status.update(Text("● not connected — retrying in 2s", style="red"))
+            line = Text("● not connected — retrying in 2s", style="red")
         elif state == "disconnected":
-            status.update(Text("● disconnected — retrying in 2s", style="red"))
+            line = Text("● disconnected — retrying in 2s", style="red")
         elif state == "connecting":
-            status.update(
-                Text.assemble(
-                    ("● connected", "green"),
-                    f"  {self._host}:{self._port}  connecting",
-                )
+            line = Text.assemble(
+                ("● connected", "green"),
+                f"  {self._host}:{self._port}  connecting",
             )
         elif state.startswith("error"):
-            status.update(Text(f"● {state}", style="red"))
+            line = Text(f"● {state}", style="red")
         else:
             color = "green" if state == "ready" else "yellow"
-            status.update(
-                Text.assemble(
-                    ("● connected", "green"),
-                    f"  {self._host}:{self._port}{session}  ",
-                    (state, color),
-                )
+            line = Text.assemble(
+                ("● connected", "green"),
+                f"  {self._host}:{self._port}{session}  ",
+                (state, color),
             )
+        if self._last_context_pct > 0:
+            line.append("  ")
+            line.append_text(self._render_ctx(self._last_context_pct))
+        status.update(line)
+
+    # 上下文占用率的紧凑显示：70% 黄、85% 红
+    @staticmethod
+    def _render_ctx(pct: float) -> Text:
+        label = f"ctx:{pct * 100:.1f}%"
+        if pct >= 0.85:
+            style = "bold red"
+        elif pct >= 0.70:
+            style = "yellow"
+        else:
+            style = "dim"
+        return Text(label, style=style)
 
     # 退出前尽力关闭会话；失败也不阻塞退出
     async def action_quit(self) -> None:
@@ -139,6 +163,25 @@ class ShiwarTuiApp(App[None]):
         content = event.value.strip()
         if not content:
             return
+
+        # 本地命令：手动压缩当前会话
+        if content == "/compact":
+            event.text_area.text = ""
+            if self._client is None or self._session_id is None or self._busy:
+                await self._append(
+                    Static(Text("agent busy or disconnected"), classes="log-line")
+                )
+                return
+            self._busy = True
+            event.text_area.disabled = True
+            event.text_area.border_title = "compacting..."
+            await self._append(
+                Static(Text.assemble(("> ", "bold"), "/compact"), classes="log-line")
+            )
+            self._update_header("compacting")
+            self.run_worker(self._do_compact(), name="compact", exclusive=False)
+            return
+
         if self._client is None or self._session_id is None or self._busy:
             await self._append(
                 Static(Text("agent busy or disconnected"), classes="log-line")
@@ -183,6 +226,47 @@ class ShiwarTuiApp(App[None]):
                 )
             self._update_header("ready")
             await self._append(Static(Text(f"send error: {e}"), classes="log-line"))
+
+    # 在 worker 里执行手动压缩；结束后恢复输入框，失败只打一行错误
+    async def _do_compact(self) -> None:
+        try:
+            if self._client is None or self._session_id is None:
+                return
+            result = await self._client.send_command(
+                "session.compact",
+                {
+                    "type": "session.compact",
+                    "session_id": self._session_id,
+                    "focus": "",
+                },
+                timeout=None,
+            )
+            summary_tokens = int(result.get("summary_tokens", 0))
+            saved_tokens = int(result.get("saved_tokens", 0))
+            await self._append(
+                Static(
+                    Text.assemble(
+                        ("⚡ Context compacted", "bold cyan"),
+                        f"  summary={summary_tokens} tokens  "
+                        f"saved≈{saved_tokens} tokens",
+                    ),
+                    classes="log-line",
+                )
+            )
+        except (IpcError, OSError, RuntimeError) as e:
+            await self._append(
+                Static(Text(f"compact error: {e}"), classes="log-line")
+            )
+        finally:
+            self._busy = False
+            prompt = self._prompt()
+            if prompt is not None:
+                prompt.disabled = False
+                prompt.border_title = (
+                    "type a message — Enter to send, Shift+Enter for newline"
+                )
+                prompt.focus()
+            self._update_header("ready")
 
     # 收到审批请求：日志里放摘要，输入框上方放可聚焦的选择控件
     async def _show_permission(self, event: PermissionRequestedEvent) -> None:
@@ -330,6 +414,7 @@ class ShiwarTuiApp(App[None]):
                 self._client = None
                 self._session_id = None
                 self._busy = False
+                self._last_context_pct = 0.0
                 self._break_llm()  # 断线后收到的第一个 token 另起一块，不接在半句话后面
                 await self._clear_permissions()
                 prompt = self._prompt()
@@ -412,7 +497,19 @@ class ShiwarTuiApp(App[None]):
         elif isinstance(event, RunFinishedEvent):
             color = "green" if event.status == "success" else "red"
             line = Text.assemble(("■ run  ", color), event.status, f"  {event.steps} steps")
+        elif isinstance(event, ContextCompactedEvent):
+            self._last_context_pct = 0.0
+            self._update_header(self._header_state)
+            # 手动压缩的结果由 _do_compact 打印（带 saved_tokens），这里只处理自动压缩
+            if event.trigger == "auto":
+                line = Text.assemble(
+                    ("⚡ context compacted", "bold cyan"),
+                    f"  original≈{event.original_tokens} "
+                    f"→ summary={event.summary_tokens} tokens",
+                )
         elif isinstance(event, LlmUsageEvent):
+            self._last_context_pct = event.context_pct
+            self._update_header(self._header_state)
             line = Text.assemble(
                 ("  usage  ", "dim"),
                 f"in={event.input_tokens} out={event.output_tokens} "

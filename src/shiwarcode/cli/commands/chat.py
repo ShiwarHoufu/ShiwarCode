@@ -6,7 +6,9 @@ from pydantic import BaseModel
 
 from shiwarcode.cli.console import use_utf8_output
 from shiwarcode.core.bus.events import (
+    ContextCompactedEvent,
     LlmTokenEvent,
+    LlmUsageEvent,
     PermissionDeniedEvent,
     PermissionRequestedEvent,
     SessionClosedEvent,
@@ -17,7 +19,16 @@ from shiwarcode.core.bus.events import (
 from shiwarcode.core.config import Settings
 from shiwarcode.core.transport.socket_client import IpcError, SocketClient
 
-_TOPICS = ["session.*", "run.*", "step.*", "tool.*", "llm.token", "permission.*"]
+_TOPICS = [
+    "session.*",
+    "run.*",
+    "step.*",
+    "tool.*",
+    "llm.token",
+    "llm.usage",
+    "permission.*",
+    "context.*",
+]
 
 _DECISION_MAP: dict[str, str] = {
     "y": "allow_once",
@@ -61,6 +72,20 @@ class ChatPrinter:
             print(f"[permission] denied ({event.decision})")
             if self.pending_permission_id == event.tool_use_id:
                 self.pending_permission_id = None
+        elif isinstance(event, LlmUsageEvent):
+            self.ensure_newline()
+            print(
+                f"[usage] in={event.input_tokens} out={event.output_tokens} "
+                f"ctx={event.context_pct * 100:.1f}%"
+            )
+        elif isinstance(event, ContextCompactedEvent):
+            self.ensure_newline()
+            # 手动压缩的结果由 /compact 命令回包打印，这里只处理自动压缩
+            if event.trigger == "auto":
+                print(
+                    f"[compact] context compacted  original≈{event.original_tokens} "
+                    f"→ summary={event.summary_tokens} tokens"
+                )
         elif isinstance(event, SessionWaitingForInputEvent):
             self.ensure_newline()
             self.pending_permission_id = None
@@ -161,6 +186,34 @@ async def _chat_async(config: Settings) -> int:
 
             if send_task is not None:
                 print("agent is busy — wait for [waiting for input]")
+                continue
+
+            # 手动压缩当前会话；此时没有 run 在跑，等待回包不会挡住审批输入
+            if content == "/compact":
+                try:
+                    result = await client.send_command(
+                        "session.compact",
+                        {
+                            "type": "session.compact",
+                            "session_id": session_id,
+                            "focus": "",
+                        },
+                        timeout=None,
+                    )
+                    summary_tokens = int(result.get("summary_tokens", 0))
+                    saved_tokens = int(result.get("saved_tokens", 0))
+                    printer.ensure_newline()
+                    print(
+                        f"[compact] summary={summary_tokens} tokens  "
+                        f"saved≈{saved_tokens} tokens"
+                    )
+                except IpcError as e:
+                    printer.ensure_newline()
+                    print(f"error: {e}", file=sys.stderr)
+                except (OSError, RuntimeError) as e:
+                    printer.ensure_newline()
+                    print(f"error: lost connection to core ({e})", file=sys.stderr)
+                    break
                 continue
 
             send_task = asyncio.create_task(
