@@ -5,8 +5,16 @@ from typing import Any
 import pytest
 from pydantic import BaseModel
 
-from shiwarcode.core.bus.envelope import SESSION_BUSY, SESSION_CLOSED, SESSION_NOT_FOUND, RpcError
+from shiwarcode.core.bus.envelope import (
+    COMPACTION_FAILED,
+    CONFIG_ERROR,
+    SESSION_BUSY,
+    SESSION_CLOSED,
+    SESSION_NOT_FOUND,
+    RpcError,
+)
 from shiwarcode.core.bus.event_bus import EventBus
+from shiwarcode.core.llm.types import LlmResponse, UsageStats
 from shiwarcode.core.session.manager import SessionManager
 from shiwarcode.core.session.model import Session
 from shiwarcode.core.session.store import SessionStore
@@ -57,14 +65,59 @@ class _FakeRunner:
         )
 
 
+# 手动压缩用的假 provider：返回固定摘要，记录传入的 messages
+class _SummaryProvider:
+    def __init__(
+        self,
+        text: str = "SUMMARY",
+        exc: BaseException | None = None,
+        output_tokens: int = 20,
+    ) -> None:
+        self.text = text
+        self.exc = exc
+        self.output_tokens = output_tokens
+        self.calls: list[list[dict[str, Any]]] = []
+
+    async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tool_schemas: list[dict[str, Any]],
+        bus: EventBus,
+        run_id: str,
+        *,
+        step: int = 0,
+        system: str | None = None,
+    ) -> LlmResponse:
+        self.calls.append(messages)
+        if self.exc is not None:
+            raise self.exc
+        return LlmResponse(
+            stop_reason="end_turn",
+            text=self.text,
+            usage=UsageStats(
+                input_tokens=100, output_tokens=self.output_tokens
+            ),
+        )
+
+
 def _manager(
-    tmp_path: Path, runner: _FakeRunner | None = None
+    tmp_path: Path,
+    runner: _FakeRunner | None = None,
+    provider_factory: Any = None,
 ) -> tuple[SessionManager, _Collector]:
     bus = EventBus()
     collector = _Collector()
     bus.subscribe(collector.handle)
     fake = runner or _FakeRunner()
-    return SessionManager(SessionStore(tmp_path), lambda: fake, bus), collector
+    return (
+        SessionManager(
+            SessionStore(tmp_path),
+            lambda: fake,
+            bus,
+            provider_factory=provider_factory,
+        ),
+        collector,
+    )
 
 
 def _rpc_code(exc_info: pytest.ExceptionInfo[RpcError]) -> int:
@@ -156,10 +209,13 @@ async def test_missing_session_raises_not_found(tmp_path: Path) -> None:
         await manager.close("sess-missing")
     with pytest.raises(RpcError) as history_exc:
         await manager.get_history("sess-missing")
+    with pytest.raises(RpcError) as compact_exc:
+        await manager.compact("sess-missing")
 
     assert _rpc_code(send_exc) == SESSION_NOT_FOUND
     assert _rpc_code(close_exc) == SESSION_NOT_FOUND
     assert _rpc_code(history_exc) == SESSION_NOT_FOUND
+    assert _rpc_code(compact_exc) == SESSION_NOT_FOUND
 
 
 # 已关闭的 session 拒绝新消息；重复 close 是幂等的，只发一次 session.closed
@@ -229,3 +285,138 @@ async def test_get_history_returns_messages(tmp_path: Path) -> None:
         {"role": "user", "content": "hello"},
         {"role": "assistant", "content": [{"type": "text", "text": "done hello"}]},
     ]
+
+
+# 手动压缩：重写 thread、返回 token 统计、发 context.compacted(manual)
+async def test_compact_rewrites_thread_and_publishes_manual_event(tmp_path: Path) -> None:
+    provider = _SummaryProvider("SUMMARY")
+    manager, collector = _manager(tmp_path, provider_factory=lambda: provider)
+    session = await manager.create("chat")
+    await manager.send_message(session.id, "first")
+
+    result = await manager.compact(session.id, focus="timeline")
+
+    assert result.summary_tokens == 20
+    assert result.saved_tokens >= 0
+    assert manager._store.read_messages(session.id) == [
+        {"role": "user", "content": "SUMMARY"},
+        {
+            "role": "assistant",
+            "content": "Understood, I'll continue from this summary.",
+        },
+    ]
+    session_dir = tmp_path / session.id
+    assert list(session_dir.glob("thread_*.jsonl.bak"))
+    assert list(session_dir.glob("summary_*.md"))
+    assert collector.types()[-1] == "context.compacted"
+    assert "timeline" in provider.calls[0][0]["content"]
+
+
+# 空会话没有可压缩内容
+async def test_compact_empty_session_fails(tmp_path: Path) -> None:
+    provider = _SummaryProvider()
+    manager, _ = _manager(tmp_path, provider_factory=lambda: provider)
+    session = await manager.create("chat")
+
+    with pytest.raises(RpcError) as exc_info:
+        await manager.compact(session.id)
+
+    assert _rpc_code(exc_info) == COMPACTION_FAILED
+    assert provider.calls == []
+
+
+# 会话有 run 在跑时拒绝压缩
+async def test_compact_busy_session_rejected(tmp_path: Path) -> None:
+    runner = _FakeRunner()
+    runner.block = True
+    provider = _SummaryProvider()
+    manager, _ = _manager(tmp_path, runner, provider_factory=lambda: provider)
+    session = await manager.create("chat")
+
+    first = asyncio.create_task(manager.send_message(session.id, "first"))
+    await asyncio.wait_for(runner.started.wait(), timeout=5.0)
+
+    with pytest.raises(RpcError) as exc_info:
+        await manager.compact(session.id)
+
+    runner.release.set()
+    assert await first == manager._store.read_meta(session.id).run_ids[0]
+    assert _rpc_code(exc_info) == SESSION_BUSY
+    assert provider.calls == []
+
+
+# 已关闭的会话不能压缩
+async def test_compact_closed_session_rejected(tmp_path: Path) -> None:
+    provider = _SummaryProvider()
+    manager, _ = _manager(tmp_path, provider_factory=lambda: provider)
+    session = await manager.create("chat")
+    await manager.close(session.id)
+
+    with pytest.raises(RpcError) as exc_info:
+        await manager.compact(session.id)
+
+    assert _rpc_code(exc_info) == SESSION_CLOSED
+
+
+# 没有配置 provider factory
+async def test_compact_without_provider_factory_fails(tmp_path: Path) -> None:
+    manager, _ = _manager(tmp_path)
+    session = await manager.create("chat")
+    await manager.send_message(session.id, "hello")
+
+    with pytest.raises(RpcError) as exc_info:
+        await manager.compact(session.id)
+
+    assert _rpc_code(exc_info) == CONFIG_ERROR
+
+
+# provider 构造失败（例如缺 API key）映射成 CONFIG_ERROR
+async def test_compact_provider_build_error_maps_to_config_error(tmp_path: Path) -> None:
+    def factory() -> _SummaryProvider:
+        raise RuntimeError("SHIWAR_DEEPSEEK_API_KEY is not set")
+
+    manager, _ = _manager(tmp_path, provider_factory=factory)
+    session = await manager.create("chat")
+    await manager.send_message(session.id, "hello")
+
+    with pytest.raises(RpcError) as exc_info:
+        await manager.compact(session.id)
+
+    assert _rpc_code(exc_info) == CONFIG_ERROR
+
+
+# LLM 压缩失败时 thread 保持原样
+async def test_compact_llm_failure_keeps_thread(tmp_path: Path) -> None:
+    provider = _SummaryProvider(exc=RuntimeError("api down"))
+    manager, _ = _manager(tmp_path, provider_factory=lambda: provider)
+    session = await manager.create("chat")
+    await manager.send_message(session.id, "hello")
+    before = manager._store.read_messages(session.id)
+
+    with pytest.raises(RpcError) as exc_info:
+        await manager.compact(session.id)
+
+    assert _rpc_code(exc_info) == COMPACTION_FAILED
+    assert manager._store.read_messages(session.id) == before
+
+
+# 写盘失败时 thread 保持原样
+async def test_compact_write_failure_keeps_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = _SummaryProvider("SUMMARY")
+    manager, _ = _manager(tmp_path, provider_factory=lambda: provider)
+    session = await manager.create("chat")
+    await manager.send_message(session.id, "hello")
+    before = manager._store.read_messages(session.id)
+
+    def boom(*args: Any, **kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(manager._store, "write_compacted", boom)
+
+    with pytest.raises(RpcError) as exc_info:
+        await manager.compact(session.id)
+
+    assert _rpc_code(exc_info) == COMPACTION_FAILED
+    assert manager._store.read_messages(session.id) == before

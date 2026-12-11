@@ -1,9 +1,11 @@
 import asyncio
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from shiwarcode.core.bus.envelope import (
+    COMPACTION_FAILED,
+    CONFIG_ERROR,
     SESSION_BUSY,
     SESSION_CLOSED,
     SESSION_NOT_FOUND,
@@ -11,15 +13,21 @@ from shiwarcode.core.bus.envelope import (
 )
 from shiwarcode.core.bus.event_bus import EventBus
 from shiwarcode.core.bus.events import (
+    ContextCompactedEvent,
     SessionClosedEvent,
     SessionCreatedEvent,
     SessionMessageReceivedEvent,
     SessionResumedEvent,
     SessionWaitingForInputEvent,
 )
+from shiwarcode.core.compact.compactor import SUMMARY_ACK, Compactor
+from shiwarcode.core.llm.base import LLMProvider
 from shiwarcode.core.runs import new_run_id
 from shiwarcode.core.session.model import Session, SessionMode, new_session_id
 from shiwarcode.core.session.store import SessionStore
+
+if TYPE_CHECKING:
+    from shiwarcode.core.bus.commands import SessionCompactResult
 
 
 # 一轮 run 的执行入口；AgentRunner 结构上满足它，单元测试注入更轻的假实现
@@ -41,16 +49,18 @@ def _now() -> str:
 
 
 class SessionManager:
-    # 初始化会话管理器：文件存储、runner 工厂、事件总线
+    # 初始化会话管理器：文件存储、runner 工厂、事件总线、手动压缩用的 provider 工厂
     def __init__(
         self,
         store: SessionStore,
         runner_factory: Callable[[], Runner],
         bus: EventBus,
+        provider_factory: Callable[[], LLMProvider] | None = None,
     ) -> None:
         self._store = store
         self._runner_factory = runner_factory
         self._bus = bus
+        self._provider_factory = provider_factory
         self._sessions: dict[str, Session] = {}
         self._locks: dict[str, asyncio.Lock] = {}
 
@@ -140,6 +150,71 @@ class SessionManager:
             session.updated_at = _now()
             self._store.write_meta(session)
             await self._bus.publish(SessionClosedEvent(session_id=sid))
+
+    # 手动压缩：锁内读历史、调 LLM 生成摘要、原子重写 thread，并发布 context.compacted
+    async def compact(self, sid: str, focus: str = "") -> "SessionCompactResult":
+        # 局部导入：commands → session.model 会触发本包 __init__，模块级导入会形成循环
+        from shiwarcode.core.bus.commands import SessionCompactResult
+
+        session = self._get_session(sid)
+        lock = self._locks[sid]
+        if lock.locked():
+            raise RpcError(SESSION_BUSY, "session busy")
+
+        async with lock:
+            if session.status == "closed":
+                raise RpcError(SESSION_CLOSED, "session already closed")
+            if self._provider_factory is None:
+                raise RpcError(CONFIG_ERROR, "LLM provider is not configured for compaction")
+            try:
+                provider = self._provider_factory()
+            except RuntimeError as exc:
+                raise RpcError(CONFIG_ERROR, str(exc)) from exc
+
+            messages = self._store.read_messages(sid)
+            if not messages:
+                raise RpcError(COMPACTION_FAILED, "session has no messages to compact")
+
+            compactor = Compactor(
+                self._bus,
+                summary_dir=self._store.session_dir(sid),
+                session_id=sid,
+            )
+            result = await compactor.compact_messages(
+                messages, provider, focus=focus, run_id="compact"
+            )
+            if result is None:
+                raise RpcError(
+                    COMPACTION_FAILED, "compaction failed or returned an empty summary"
+                )
+
+            new_messages = [
+                {"role": "user", "content": result.summary_text},
+                {"role": "assistant", "content": SUMMARY_ACK},
+            ]
+            try:
+                self._store.write_compacted(sid, new_messages)
+            except OSError as exc:
+                raise RpcError(
+                    COMPACTION_FAILED, f"failed to write compacted thread: {exc}"
+                ) from exc
+            compactor.write_summary(result.summary_text)
+
+            await self._bus.publish(
+                ContextCompactedEvent(
+                    session_id=sid,
+                    run_id="",
+                    original_tokens=result.original_token_estimate,
+                    summary_tokens=result.summary_tokens,
+                    trigger="manual",
+                )
+            )
+            return SessionCompactResult(
+                summary_tokens=result.summary_tokens,
+                saved_tokens=max(
+                    0, result.original_token_estimate - result.summary_tokens
+                ),
+            )
 
     # 读取指定 session 的完整对话历史（Anthropic messages 格式）
     async def get_history(self, sid: str) -> list[dict[str, Any]]:

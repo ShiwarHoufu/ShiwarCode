@@ -141,6 +141,7 @@ class MockProvider:
     def __init__(self, responses: list[LlmResponse], exc: BaseException | None = None) -> None:
         self._responses = iter(responses)
         self._exc = exc
+        self.calls: list[list[dict[str, Any]]] = []
 
     async def chat(
         self,
@@ -152,6 +153,7 @@ class MockProvider:
         step: int = 0,
         system: str | None = None,
     ) -> LlmResponse:
+        self.calls.append([dict(m) for m in messages])
         if self._exc is not None:
             raise self._exc
         return next(self._responses)

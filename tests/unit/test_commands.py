@@ -16,6 +16,8 @@ from shiwarcode.core.bus.commands import (
     PongResult,
     SessionCloseCommand,
     SessionCloseResult,
+    SessionCompactCommand,
+    SessionCompactResult,
     SessionCreateCommand,
     SessionCreateResult,
     SessionGetHistoryCommand,
@@ -178,6 +180,29 @@ def test_session_close_models() -> None:
         SessionCloseResult(status="done")  # type: ignore[arg-type]
 
 
+def test_session_compact_command_defaults() -> None:
+    cmd = SessionCompactCommand(session_id="sess-1")
+    assert cmd.type == "session.compact"
+    assert cmd.focus == ""
+
+
+def test_session_compact_command_roundtrip() -> None:
+    cmd = SessionCompactCommand(session_id="sess-1", focus="timeline")
+    cmd2 = SessionCompactCommand.model_validate_json(cmd.model_dump_json())
+    assert cmd2.session_id == "sess-1"
+    assert cmd2.focus == "timeline"
+
+
+def test_session_compact_command_requires_session_id() -> None:
+    with pytest.raises(ValidationError):
+        SessionCompactCommand.model_validate({})
+
+
+def test_session_compact_result_roundtrip() -> None:
+    result = SessionCompactResult(summary_tokens=10, saved_tokens=90)
+    assert SessionCompactResult.model_validate_json(result.model_dump_json()) == result
+
+
 def test_permission_respond_command_roundtrip() -> None:
     cmd = PermissionRespondCommand(tool_use_id="t1", decision="always_allow")
     cmd2 = PermissionRespondCommand.model_validate_json(cmd.model_dump_json())
@@ -219,6 +244,10 @@ def test_permission_respond_rejects_invalid_decision() -> None:
         ),
         ({"type": "session.get_history", "session_id": "s1"}, SessionGetHistoryCommand),
         ({"type": "session.close", "session_id": "s1"}, SessionCloseCommand),
+        (
+            {"type": "session.compact", "session_id": "s1", "focus": "goals"},
+            SessionCompactCommand,
+        ),
         (
             {"type": "permission.respond", "tool_use_id": "t1", "decision": "deny_once"},
             PermissionRespondCommand,

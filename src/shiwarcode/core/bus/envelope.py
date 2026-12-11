@@ -45,6 +45,7 @@ CONFIG_ERROR = -32002  # 配置缺失或非法（例如没设 API key）
 SESSION_NOT_FOUND = -32010  # session_id 不存在
 SESSION_CLOSED = -32011  # 已关闭的 session 不能再发消息
 SESSION_BUSY = -32012  # 同一 session 或 core 正在执行 run
+COMPACTION_FAILED = -32020  # 手动压缩失败（空历史 / 空摘要 / 写盘失败）
 
 
 # handler 主动抛出的应用层错误；SocketServer 捕获后原样转成 JSON-RPC 错误响应

@@ -32,6 +32,16 @@ from shiwarcode.core.trace.provider import TracingProvider
 from shiwarcode.core.trace.writer import TraceWriter
 
 
+# 用配置里的模型和 API key 构造 DeepSeek provider；runner 和手动压缩共用
+def build_provider(config: Settings) -> DeepSeekProvider:
+    key = config.deepseek_api_key
+    return DeepSeekProvider(
+        config.llm_model,
+        api_key=key.get_secret_value() if key else None,
+        context_window=config.llm_context_window,
+    )
+
+
 class AgentRunner:
     # 组装所有运行时依赖，准备执行一次完整的 agent run
     def __init__(
@@ -52,15 +62,6 @@ class AgentRunner:
         self._runs_dir = runs_dir or RUNS_DIR
         self._trace = trace
         self._permission_manager = permission_manager
-
-    # 用配置里的模型和 API key 构造 DeepSeek provider
-    def _build_provider(self) -> DeepSeekProvider:
-        key = self._config.deepseek_api_key
-        return DeepSeekProvider(
-            self._config.llm_model,
-            api_key=key.get_secret_value() if key else None,
-            context_window=self._config.llm_context_window,
-        )
 
     # 构建工具注册表：四个执行工具都以当前工作目录为根，四个任务工具共享同一个 TaskManager
     # 注册顺序固定：tool_schemas() 按注册顺序返回，前缀稳定，模型的缓存才稳定
@@ -97,7 +98,7 @@ class AgentRunner:
         store: SessionStore | None = None,
     ) -> Path:
         # 先构造 provider：缺 API key 时在产生任何副作用（建 run 目录）之前就失败
-        provider: LLMProvider = self._provider or self._build_provider()
+        provider: LLMProvider = self._provider or build_provider(self._config)
         if self._trace is not None:  # 包一层：每次 chat() 前后写 trace
             provider = TracingProvider(
                 provider,

@@ -23,6 +23,8 @@ from shiwarcode.core.bus.commands import (
     PongResult,
     SessionCloseCommand,
     SessionCloseResult,
+    SessionCompactCommand,
+    SessionCompactResult,
     SessionCreateCommand,
     SessionCreateResult,
     SessionGetHistoryCommand,
@@ -43,9 +45,10 @@ from shiwarcode.core.config import Settings, get_config
 from shiwarcode.core.llm.base import LLMProvider
 from shiwarcode.core.logging_setup import setup_logging
 from shiwarcode.core.permissions.manager import PermissionManager
-from shiwarcode.core.runner import AgentRunner
+from shiwarcode.core.runner import AgentRunner, build_provider
 from shiwarcode.core.runs import events_file, new_run_id
 from shiwarcode.core.session import SESSIONS_DIR, SessionManager, SessionStore
+from shiwarcode.core.trace.provider import TracingProvider
 from shiwarcode.core.trace.record import TraceRecord
 from shiwarcode.core.trace.writer import TraceWriter
 from shiwarcode.core.transport.ipc_broadcaster import IpcEventBroadcaster, matches_topic
@@ -98,6 +101,18 @@ class CoreApp:
         if self._config is None:
             raise RuntimeError("CoreApp.run() has not started yet")
         return self._config
+
+    # 构造手动压缩用的 provider：优先用注入的，否则按配置新建；trace 开启时包一层
+    def _compact_provider(self) -> LLMProvider:
+        config = self._require_config()
+        provider: LLMProvider = self._provider or build_provider(config)
+        if self._trace is not None:
+            return TracingProvider(
+                provider,
+                self._trace,
+                include_payload=config.trace_include_llm_payload,
+            )
+        return provider
 
     # 处理 core.ping 请求，返回服务版本、运行时长和接收时间
     async def _ping_handler(
@@ -223,6 +238,13 @@ class CoreApp:
         self._permissions.respond(cmd.tool_use_id, cmd.decision)
         return PermissionRespondResult()
 
+    # 手动压缩 session thread；会话锁保证不会和 run 并发读写
+    async def _session_compact_handler(
+        self, params: dict[str, Any], writer: asyncio.StreamWriter
+    ) -> SessionCompactResult:
+        cmd = SessionCompactCommand.model_validate(params)
+        return await self._require_sessions().compact(cmd.session_id, cmd.focus)
+
     # 关闭会话；先把该会话挂起的审批拒掉，避免 run 卡到超时
     async def _session_close_handler(
         self, params: dict[str, Any], writer: asyncio.StreamWriter
@@ -331,6 +353,7 @@ class CoreApp:
                 permission_manager=self._permissions,
             ),
             bus=self._bus,
+            provider_factory=self._compact_provider,
         )
 
         # 创建TCP服务器并注册RPC方法
@@ -347,6 +370,7 @@ class CoreApp:
         server.register("session.send_message", self._session_send_handler)
         server.register("session.get_history", self._session_history_handler)
         server.register("session.close", self._session_close_handler)
+        server.register("session.compact", self._session_compact_handler)
         server.register("permission.respond", self._permission_respond_handler)
 
         addr = await server.start()

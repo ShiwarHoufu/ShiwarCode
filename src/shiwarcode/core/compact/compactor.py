@@ -55,7 +55,7 @@ discovered during the run.
 Be concise. Omit reasoning steps and intermediate attempts. Keep conclusions.\
 """
 
-_SUMMARY_ACK = "Understood, I'll continue from this summary."
+SUMMARY_ACK = "Understood, I'll continue from this summary."
 
 
 # 返回带微秒的时间戳，避免同一秒内多次压缩写同名文件
@@ -166,7 +166,7 @@ class Compactor:
 
         new_messages = [
             {"role": "user", "content": result.summary_text},
-            {"role": "assistant", "content": _SUMMARY_ACK},
+            {"role": "assistant", "content": SUMMARY_ACK},
         ]
 
         # 先落盘，成功后才换内存：写盘失败时 thread 仍是旧完整历史，语义一致
@@ -185,7 +185,7 @@ class Compactor:
         if self._on_persisted is not None:
             self._on_persisted(len(new_messages))
 
-        self._write_summary(result.summary_text)
+        self.write_summary(result.summary_text)
         await self._bus.publish(
             ContextCompactedEvent(
                 session_id=self._session_id,
@@ -204,8 +204,8 @@ class Compactor:
         )
         return result
 
-    # 把摘要原文写到 summary_<ts>.md；写失败只记日志，不影响 run
-    def _write_summary(self, text: str) -> None:
+    # 把摘要原文写到 summary_<ts>.md；手动压缩也复用这个方法
+    def write_summary(self, text: str) -> None:
         if self._summary_dir is None:
             return
         try:
