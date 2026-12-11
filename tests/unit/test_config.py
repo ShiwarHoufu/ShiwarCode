@@ -350,3 +350,135 @@ def test_get_config_exits_on_bad_toml(monkeypatch: pytest.MonkeyPatch, tmp_path:
     with pytest.raises(SystemExit) as excinfo:
         get_config()
     assert "Config error" in str(excinfo.value)
+
+
+def test_mcp_servers_default_empty() -> None:
+    assert Settings().mcp_servers == []
+
+
+def test_llm_thinking_budget_default_zero() -> None:
+    assert Settings().llm_thinking_budget == 0
+
+
+def test_mcp_servers_from_toml(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    toml = """
+[[mcp_servers]]
+name = "filesystem"
+transport = "stdio"
+command = "npx"
+args = ["-y", "server-filesystem"]
+env = { TOKEN = "x" }
+
+[[mcp_servers]]
+name = "local"
+transport = "tcp"
+host = "127.0.0.1"
+port = 3100
+"""
+    use_toml(monkeypatch, tmp_path / "config.toml", toml)
+    s = Settings()
+    assert len(s.mcp_servers) == 2
+
+    fs = s.mcp_servers[0]
+    assert fs.name == "filesystem"
+    assert fs.transport == "stdio"
+    assert fs.command == "npx"
+    assert fs.args == ["-y", "server-filesystem"]
+    assert fs.env == {"TOKEN": "x"}
+
+    local = s.mcp_servers[1]
+    assert local.transport == "tcp"
+    assert local.host == "127.0.0.1"
+    assert local.port == 3100
+    assert local.command == ""
+
+
+def test_mcp_servers_from_env_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        "SHIWAR_MCP_SERVERS",
+        '[{"name": "fs", "command": "python", "args": ["server.py"]}]',
+    )
+    servers = Settings().mcp_servers
+    assert len(servers) == 1
+    assert servers[0].name == "fs"
+    assert servers[0].command == "python"
+    assert servers[0].args == ["server.py"]
+
+
+def test_mcp_server_tcp_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_MCP_SERVERS", '[{"name": "x", "transport": "tcp"}]')
+    server = Settings().mcp_servers[0]
+    assert server.host == "localhost"
+    assert server.port == 3000
+
+
+def test_mcp_server_stdio_requires_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_MCP_SERVERS", '[{"name": "x", "transport": "stdio"}]')
+    with pytest.raises(ValidationError, match="requires 'command'"):
+        Settings()
+
+
+def test_mcp_server_duplicate_name_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        "SHIWAR_MCP_SERVERS",
+        '[{"name": "x", "command": "a"}, {"name": "x", "command": "b"}]',
+    )
+    with pytest.raises(ValidationError, match="duplicated"):
+        Settings()
+
+
+@pytest.mark.parametrize("transport", ["http", "sse"])
+def test_mcp_server_invalid_transport_raises(
+    monkeypatch: pytest.MonkeyPatch, transport: str
+) -> None:
+    monkeypatch.setenv(
+        "SHIWAR_MCP_SERVERS",
+        f'[{{"name": "x", "transport": "{transport}", "command": "a"}}]',
+    )
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_mcp_server_unknown_key_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        "SHIWAR_MCP_SERVERS",
+        '[{"name": "x", "command": "a", "bogus": 1}]',
+    )
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_mcp_server_invalid_name_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_MCP_SERVERS", '[{"name": "bad name", "command": "a"}]')
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_mcp_server_invalid_port_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        "SHIWAR_MCP_SERVERS",
+        '[{"name": "x", "transport": "tcp", "port": 70000}]',
+    )
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_llm_thinking_budget_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_LLM_THINKING_BUDGET", "2048")
+    assert Settings().llm_thinking_budget == 2048
+
+
+def test_llm_thinking_budget_from_toml(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    use_toml(monkeypatch, tmp_path / "config.toml", "llm_thinking_budget = 1024\n")
+    assert Settings().llm_thinking_budget == 1024
+
+
+@pytest.mark.parametrize("value", ["-1", "8192", "abc"])
+def test_invalid_llm_thinking_budget_raises(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("SHIWAR_LLM_THINKING_BUDGET", value)
+    with pytest.raises(ValidationError):
+        Settings()

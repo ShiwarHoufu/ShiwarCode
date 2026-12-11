@@ -102,6 +102,21 @@ class SessionCompactResult(BaseModel):
     saved_tokens: int
 
 
+class SkillListCommand(BaseModel):
+    type: Literal["skill.list"] = "skill.list"
+
+
+class SkillInfo(BaseModel):
+    name: str
+    description: str
+    allowed_tools: list[str] = Field(default_factory=list)
+    source: Literal["builtin", "project", "global"] = "builtin"
+
+
+class SkillListResult(BaseModel):
+    skills: list[SkillInfo]
+
+
 # 根据 type 字段决定命令类型的判别联合
 Command = Annotated[
     PingCommand
@@ -112,6 +127,7 @@ Command = Annotated[
     | SessionGetHistoryCommand
     | SessionCloseCommand
     | PermissionRespondCommand
-    | SessionCompactCommand,
+    | SessionCompactCommand
+    | SkillListCommand,
     Discriminator("type"),
 ]

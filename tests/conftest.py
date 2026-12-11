@@ -56,6 +56,7 @@ def daemon_env(port: int, tmp_path: Path) -> dict[str, str]:
         SHIWAR_TRACE_ENABLED="false",  # 跑测试不要往 ~/.shiwar/traces 里堆记录
         SHIWAR_PERMISSION_POLICY_FILE=str(tmp_path / "policy.toml"),
         SHIWAR_GLOBAL_CONTEXT_FILE=str(tmp_path / "global_context.md"),
+        SHIWAR_MCP_SERVERS="[]",  # 不读开发者真实配置里的 MCP server
     )
     return env
 

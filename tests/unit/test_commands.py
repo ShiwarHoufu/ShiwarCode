@@ -24,6 +24,9 @@ from shiwarcode.core.bus.commands import (
     SessionGetHistoryResult,
     SessionSendMessageCommand,
     SessionSendMessageResult,
+    SkillInfo,
+    SkillListCommand,
+    SkillListResult,
 )
 
 
@@ -232,6 +235,40 @@ def test_permission_respond_rejects_invalid_decision() -> None:
         )
 
 
+def test_skill_list_command_defaults() -> None:
+    cmd = SkillListCommand()
+    assert cmd.type == "skill.list"
+    assert SkillListCommand.model_validate_json(cmd.model_dump_json()) == cmd
+
+
+def test_skill_list_result_roundtrip() -> None:
+    result = SkillListResult(
+        skills=[
+            SkillInfo(
+                name="review",
+                description="审查代码",
+                allowed_tools=["read_file", "bash"],
+                source="project",
+            )
+        ]
+    )
+    result2 = SkillListResult.model_validate_json(result.model_dump_json())
+    assert result2 == result
+    assert result2.skills[0].allowed_tools == ["read_file", "bash"]
+    assert result2.skills[0].source == "project"
+
+
+def test_skill_info_defaults() -> None:
+    info = SkillInfo(name="plain", description="")
+    assert info.allowed_tools == []
+    assert info.source == "builtin"
+
+
+def test_skill_info_rejects_invalid_source() -> None:
+    with pytest.raises(ValidationError):
+        SkillInfo.model_validate({"name": "x", "description": "", "source": "user"})
+
+
 @pytest.mark.parametrize(
     "payload,expected",
     [
@@ -252,6 +289,7 @@ def test_permission_respond_rejects_invalid_decision() -> None:
             {"type": "permission.respond", "tool_use_id": "t1", "decision": "deny_once"},
             PermissionRespondCommand,
         ),
+        ({"type": "skill.list"}, SkillListCommand),
     ],
 )
 def test_command_union_dispatches_new_types(

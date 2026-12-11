@@ -194,6 +194,35 @@ class PermissionDeniedEvent(BaseModel):
     ts: datetime = Field(default_factory=_now)
 
 
+class SubagentStartedEvent(BaseModel):
+    type: Literal["subagent.started"] = "subagent.started"
+    run_id: str  # 子 agent 的 run_id
+    parent_run_id: str
+    session_id: str = ""
+    description: str
+    subagent_type: str = ""
+    ts: datetime = Field(default_factory=_now)
+
+
+class SubagentFinishedEvent(BaseModel):
+    type: Literal["subagent.finished"] = "subagent.finished"
+    run_id: str
+    parent_run_id: str
+    status: Literal["success", "failed"]
+    reason: str | None = None
+    elapsed_ms: int = 0
+    ts: datetime = Field(default_factory=_now)
+
+
+class SkillInvokedEvent(BaseModel):
+    type: Literal["skill.invoked"] = "skill.invoked"
+    session_id: str = ""
+    run_id: str = ""
+    skill_name: str
+    arguments: str = ""
+    ts: datetime = Field(default_factory=_now)
+
+
 # 根据 type 字段决定事件类型的判别联合
 Event = Annotated[
     CoreStartedEvent
@@ -215,6 +244,9 @@ Event = Annotated[
     | ContextCompactedEvent
     | PermissionRequestedEvent
     | PermissionGrantedEvent
-    | PermissionDeniedEvent,
+    | PermissionDeniedEvent
+    | SubagentStartedEvent
+    | SubagentFinishedEvent
+    | SkillInvokedEvent,
     Discriminator("type"),
 ]

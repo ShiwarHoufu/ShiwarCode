@@ -1,9 +1,9 @@
 import os
 import tomllib
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import Field, SecretStr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -12,6 +12,19 @@ from pydantic_settings import (
 )
 
 _DEFAULT_CONFIG_PATH = "~/.shiwar/config.toml"
+
+
+# 单个 MCP server 的配置；stdio 与 tcp 共用一个模型，按 transport 取对应字段
+class McpServerConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, pattern=r"^[A-Za-z0-9_-]+$")
+    transport: Literal["stdio", "tcp"] = "stdio"
+    command: str = ""  # stdio 专用：可执行文件路径
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+    host: str = "localhost"  # tcp 专用
+    port: int = Field(default=3000, ge=1, le=65535)
 
 
 class Settings(BaseSettings):
@@ -33,6 +46,8 @@ class Settings(BaseSettings):
     deepseek_api_key: SecretStr | None = None  # 不设则无法调用 LLM，provider 构造时会报错
     # 模型上下文窗口大小，用于把 usage 换算成上下文占用率（context_pct）
     llm_context_window: int = Field(default=128_000, ge=1_000)
+    # extended thinking 的预算；0 = 关闭。必须小于 max_tokens（provider 里固定 8192）
+    llm_thinking_budget: int = Field(default=0, ge=0, lt=8192)
 
     # ---- trace（系统级统一时间线，调试用）----
     trace_enabled: bool = True
@@ -52,6 +67,24 @@ class Settings(BaseSettings):
     # ---- 分层记忆 ----
     global_context_file: str = "~/.shiwar/context.md"  # 全局记忆：跨项目、跨会话
     project_context_file: str = ".shiwar/context.md"  # 项目记忆：相对当前工作目录
+
+    # ---- MCP ----
+    # TOML 里用 [[mcp_servers]] 数组表；环境变量 SHIWAR_MCP_SERVERS 传 JSON 数组
+    mcp_servers: list[McpServerConfig] = Field(default_factory=list)
+
+    # 跨字段校验：MCP server 名唯一；stdio 必须有 command
+    @model_validator(mode="after")
+    def _validate_mcp_servers(self) -> Self:
+        seen: set[str] = set()
+        for i, server in enumerate(self.mcp_servers):
+            if server.name in seen:
+                raise ValueError(f"mcp_servers[{i}].name duplicated: {server.name}")
+            seen.add(server.name)
+            if server.transport == "stdio" and not server.command.strip():
+                raise ValueError(
+                    f"mcp_servers[{i}] ({server.name}): stdio transport requires 'command'"
+                )
+        return self
 
     # 声明配置来源优先级：构造参数 > 环境变量 > .env > TOML > 字段默认值
     @classmethod

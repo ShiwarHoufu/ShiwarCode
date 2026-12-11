@@ -21,8 +21,11 @@ from shiwarcode.core.bus.events import (
     SessionMessageReceivedEvent,
     SessionResumedEvent,
     SessionWaitingForInputEvent,
+    SkillInvokedEvent,
     StepFinishedEvent,
     StepStartedEvent,
+    SubagentFinishedEvent,
+    SubagentStartedEvent,
     ToolCallFailedEvent,
     ToolCallFinishedEvent,
     ToolCallStartedEvent,
@@ -228,6 +231,28 @@ def test_tool_call_finished_event_round_trips_output() -> None:
             },
             PermissionDeniedEvent,
         ),
+        (
+            {
+                "type": "subagent.started",
+                "run_id": "c1",
+                "parent_run_id": "r1",
+                "description": "plan the work",
+            },
+            SubagentStartedEvent,
+        ),
+        (
+            {
+                "type": "subagent.finished",
+                "run_id": "c1",
+                "parent_run_id": "r1",
+                "status": "success",
+            },
+            SubagentFinishedEvent,
+        ),
+        (
+            {"type": "skill.invoked", "skill_name": "review", "arguments": "src/"},
+            SkillInvokedEvent,
+        ),
     ],
 )
 def test_event_union_dispatches_new_types(
@@ -299,3 +324,51 @@ def test_permission_decision_events_roundtrip() -> None:
 def test_permission_granted_event_requires_decision() -> None:
     with pytest.raises(ValidationError):
         PermissionGrantedEvent.model_validate({"run_id": "r1", "tool_use_id": "t1"})
+
+
+# 子 Agent 的 session_id / subagent_type 可省略，往返后保持一致
+def test_subagent_started_event_defaults_and_roundtrip() -> None:
+    evt = SubagentStartedEvent(run_id="c1", parent_run_id="r1", description="plan")
+    assert evt.session_id == ""
+    assert evt.subagent_type == ""
+    evt2 = SubagentStartedEvent.model_validate_json(evt.model_dump_json())
+    assert evt2 == evt
+    assert evt2.ts.tzinfo is not None
+
+
+# 完成事件的 reason / elapsed_ms 可选，失败原因原样往返
+def test_subagent_finished_event_roundtrip() -> None:
+    evt = SubagentFinishedEvent(
+        run_id="c1",
+        parent_run_id="r1",
+        status="failed",
+        reason="exceeded_max_steps",
+        elapsed_ms=1234,
+    )
+    evt2 = SubagentFinishedEvent.model_validate_json(evt.model_dump_json())
+    assert evt2 == evt
+    assert evt2.reason == "exceeded_max_steps"
+    assert evt2.elapsed_ms == 1234
+
+
+def test_subagent_finished_event_defaults() -> None:
+    evt = SubagentFinishedEvent(run_id="c1", parent_run_id="r1", status="success")
+    assert evt.reason is None
+    assert evt.elapsed_ms == 0
+
+
+def test_subagent_finished_rejects_invalid_status() -> None:
+    with pytest.raises(ValidationError):
+        SubagentFinishedEvent.model_validate(
+            {"run_id": "c1", "parent_run_id": "r1", "status": "running"}
+        )
+
+
+# skill.invoked 的 session_id / run_id 可省略，参数原样往返
+def test_skill_invoked_event_defaults_and_roundtrip() -> None:
+    evt = SkillInvokedEvent(skill_name="review", arguments="src/")
+    assert evt.session_id == ""
+    assert evt.run_id == ""
+    evt2 = SkillInvokedEvent.model_validate_json(evt.model_dump_json())
+    assert evt2 == evt
+    assert evt2.arguments == "src/"
