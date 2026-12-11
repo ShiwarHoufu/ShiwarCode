@@ -21,8 +21,9 @@ def write_env(path: Path, text: str) -> Path:
 
 
 def test_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
-    # isolated_env 会注入策略文件路径；这里要看真正的字段默认值
+    # isolated_env 会注入策略 / 记忆文件路径；这里要看真正的字段默认值
     monkeypatch.delenv("SHIWAR_PERMISSION_POLICY_FILE", raising=False)
+    monkeypatch.delenv("SHIWAR_GLOBAL_CONTEXT_FILE", raising=False)
     s = Settings()
     assert s.host == "127.0.0.1"
     assert s.port == 7438
@@ -40,6 +41,8 @@ def test_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.permission_policy_file == "~/.shiwar/policy.toml"
     assert s.compact_tool_result_limit == 8_000
     assert s.compact_tool_result_keep == 4_000
+    assert s.global_context_file == "~/.shiwar/context.md"
+    assert s.project_context_file == ".shiwar/context.md"
 
 
 def test_toml_overrides_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -273,6 +276,35 @@ def test_invalid_compact_tool_budget_raises(
     monkeypatch.setenv(name, value)
     with pytest.raises(ValidationError):
         Settings()
+
+
+def test_memory_files_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_GLOBAL_CONTEXT_FILE", "/tmp/global.md")
+    monkeypatch.setenv("SHIWAR_PROJECT_CONTEXT_FILE", "./project.md")
+    s = Settings()
+    assert s.global_context_file == "/tmp/global.md"
+    assert s.project_context_file == "./project.md"
+
+
+def test_memory_files_from_toml(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # 环境变量优先级高于 TOML；先清掉 isolated_env 注入的值
+    monkeypatch.delenv("SHIWAR_GLOBAL_CONTEXT_FILE", raising=False)
+    monkeypatch.delenv("SHIWAR_PROJECT_CONTEXT_FILE", raising=False)
+    toml = 'global_context_file = "g.md"\nproject_context_file = "p.md"\n'
+    use_toml(monkeypatch, tmp_path / "config.toml", toml)
+    s = Settings()
+    assert s.global_context_file == "g.md"
+    assert s.project_context_file == "p.md"
+
+
+def test_memory_file_paths_can_be_disabled_with_empty_string(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SHIWAR_GLOBAL_CONTEXT_FILE", "")
+    monkeypatch.setenv("SHIWAR_PROJECT_CONTEXT_FILE", "")
+    s = Settings()
+    assert s.global_context_file == ""
+    assert s.project_context_file == ""
 
 
 def test_get_config_returns_settings() -> None:

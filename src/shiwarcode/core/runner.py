@@ -9,6 +9,7 @@ from shiwarcode.core.context import ExecutionContext
 from shiwarcode.core.llm.base import LLMProvider
 from shiwarcode.core.llm.provider import DeepSeekProvider
 from shiwarcode.core.loop import AgentLoop
+from shiwarcode.core.memory.loader import load_context_file
 from shiwarcode.core.permissions.manager import PermissionManager
 from shiwarcode.core.runs import RUNS_DIR, ensure_run_dir, events_file, new_run_id
 from shiwarcode.core.session.model import Session
@@ -138,6 +139,8 @@ class AgentRunner:
             goal=goal,
             max_steps=self._config.max_steps,
             session_notes=notes,
+            global_context=load_context_file(self._config.global_context_file),
+            project_context=load_context_file(self._config.project_context_file),
             messages=[dict(m) for m in history],
         )
 

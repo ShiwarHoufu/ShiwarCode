@@ -30,6 +30,8 @@ def isolated_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setenv("SHIWAR_CONFIG", str(tmp_path / "missing.toml"))
     # 持久化审批策略绝不能写到开发者真实 home
     monkeypatch.setenv("SHIWAR_PERMISSION_POLICY_FILE", str(tmp_path / "policy.toml"))
+    # 分层记忆也不能读开发者真实 home；project 默认相对 cwd（已切到 tmp）
+    monkeypatch.setenv("SHIWAR_GLOBAL_CONTEXT_FILE", str(tmp_path / "global_context.md"))
     monkeypatch.chdir(tmp_path)
     return tmp_path
 
@@ -53,6 +55,7 @@ def daemon_env(port: int, tmp_path: Path) -> dict[str, str]:
         SHIWAR_CONFIG=str(tmp_path / "nope.toml"),
         SHIWAR_TRACE_ENABLED="false",  # 跑测试不要往 ~/.shiwar/traces 里堆记录
         SHIWAR_PERMISSION_POLICY_FILE=str(tmp_path / "policy.toml"),
+        SHIWAR_GLOBAL_CONTEXT_FILE=str(tmp_path / "global_context.md"),
     )
     return env
 

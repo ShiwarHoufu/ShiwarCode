@@ -359,6 +359,46 @@ async def test_session_history_and_notes_are_injected(tmp_path: Path) -> None:
     ]
 
 
+# global / project 两层记忆文件内容进入 system prompt，且 global 在 project 之前
+async def test_memory_files_are_injected_into_system_prompt(tmp_path: Path) -> None:
+    global_file = tmp_path / "global.md"
+    global_file.write_text("GLOBAL RULE", encoding="utf-8")
+    project_file = tmp_path / "project.md"
+    project_file.write_text("PROJECT RULE", encoding="utf-8")
+
+    provider = _CapturingProvider(_end_turn())
+    runner = AgentRunner(
+        Settings(
+            global_context_file=str(global_file),
+            project_context_file=str(project_file),
+        ),
+        provider=provider,
+        runs_dir=tmp_path / "runs",
+    )
+    await runner.run("g")
+
+    system = str(provider.calls[0]["system"])
+    assert "## Global Context\nGLOBAL RULE" in system
+    assert "## Project Context\nPROJECT RULE" in system
+    assert system.index("GLOBAL RULE") < system.index("PROJECT RULE")
+
+
+# project 默认路径相对 cwd；isolated_env 已把 cwd 切到 tmp_path
+async def test_default_project_context_path_is_relative_to_cwd(tmp_path: Path) -> None:
+    project_file = tmp_path / ".shiwar" / "context.md"
+    project_file.parent.mkdir()
+    project_file.write_text("DEFAULT PROJECT RULE", encoding="utf-8")
+
+    provider = _CapturingProvider(_end_turn())
+    runner = AgentRunner(Settings(), provider=provider, runs_dir=tmp_path / "runs")
+    await runner.run("g")
+
+    system = str(provider.calls[0]["system"])
+    assert "## Project Context\nDEFAULT PROJECT RULE" in system
+    # isolated_env 把 global 指到了不存在的文件，不应出现 Global 小节
+    assert "## Global Context" not in system
+
+
 # 会话 run 里模型可以调用 note_save，笔记真的落到 notes.md
 async def test_session_run_can_call_note_save(tmp_path: Path) -> None:
     class _NoteProvider:

@@ -44,6 +44,36 @@ def test_notes_are_injected_into_system_prompt() -> None:
     assert prompt.endswith("Remember durable facts by calling note_save.")
 
 
+# 三层记忆都存在时按 global → project → session 顺序拼接
+def test_all_memory_layers_are_injected_in_order() -> None:
+    ctx = _ctx(
+        global_context="global line",
+        project_context="project line",
+        session_notes="session note",
+    )
+    prompt = ctx.system_prompt("BASE")
+
+    assert prompt.startswith("BASE\n\n## Global Context\nglobal line")
+    assert "## Project Context\nproject line" in prompt
+    assert "## Session Notes\nsession note" in prompt
+    assert prompt.index("Global") < prompt.index("Project") < prompt.index("Session")
+
+
+# 只有 global 时不会出现 project / session 标题
+def test_only_global_layer() -> None:
+    prompt = _ctx(global_context="global line").system_prompt("BASE")
+
+    assert "## Global Context" in prompt
+    assert "## Project Context" not in prompt
+    assert "## Session Notes" not in prompt
+
+
+# 空白层被忽略，不产生空标题
+def test_blank_memory_layers_are_ignored() -> None:
+    ctx = _ctx(global_context="  ", project_context="\n\t", session_notes="")
+    assert ctx.system_prompt("BASE") == "BASE"
+
+
 def test_initial_state() -> None:
     ctx = _ctx()
     assert ctx.step == 0

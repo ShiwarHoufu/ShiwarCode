@@ -48,6 +48,10 @@ class Settings(BaseSettings):
     compact_tool_result_limit: int = Field(default=8_000, ge=1)  # 超过则截断
     compact_tool_result_keep: int = Field(default=4_000, ge=1)  # 截断后保留的前缀
 
+    # ---- 分层记忆 ----
+    global_context_file: str = "~/.shiwar/context.md"  # 全局记忆：跨项目、跨会话
+    project_context_file: str = ".shiwar/context.md"  # 项目记忆：相对当前工作目录
+
     # 声明配置来源优先级：构造参数 > 环境变量 > .env > TOML > 字段默认值
     @classmethod
     def settings_customise_sources(
