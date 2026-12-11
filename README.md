@@ -4,6 +4,7 @@
 
 - **两种使用方式**：`shiwar run` 跑一次性任务
 - `shiwar chat` / `shiwar-tui` 进行多轮会话
+- **长会话不撞墙**：分层记忆 + tool_result 截断 + LLM 摘要压缩，支持 `/compact` 手动压缩
 
 ---
 
@@ -62,7 +63,7 @@ SHIWAR_PORT=8000 uv run shiwar-core   # 临时换端口
 uv run shiwar --version              # 打印版本号
 uv run shiwar ping                   # 探测 core 是否存活，打印版本 / uptime / 延迟
 uv run shiwar run --goal "..."       # 一次性任务；实时流式打印 token 和工具调用
-uv run shiwar chat                   # 多轮交互会话
+uv run shiwar chat                   # 多轮交互会话；输入 /compact 手动压缩
 uv run shiwar trace [RUN_ID]         # 查看 trace 时间线
 ```
 
@@ -99,6 +100,8 @@ uv run shiwar-tui --replay RUN_ID    # 连接时回放某次 run 的历史事件
 | 鼠标点击工具块 | 展开 / 折叠完整的参数与输出 |
 | 审批时| 允许一次 / 总是允许 / 拒绝 / 总是拒绝（`↑/↓` + `Enter` 也可以） |
 
+输入 `/compact` 可手动压缩当前会话；状态栏右侧显示 `ctx:xx.x%`
+
 ---
 
 ## 配置
@@ -116,12 +119,18 @@ uv run shiwar-tui --replay RUN_ID    # 连接时回放某次 run 的历史事件
 | `SHIWAR_LOG_FORMAT` | `text` | `text` / `json` |
 | `SHIWAR_MAX_STEPS` | `20` | 单次 run 最多循环步数 |
 | `SHIWAR_LLM_MODEL` | `deepseek-flash` | 也可用 `deepseek-v4-pro` |
+| `SHIWAR_LLM_CONTEXT_WINDOW` | `128000` | 上下文窗口大小，用于把 usage 换算成占用率 |
 | `SHIWAR_DEEPSEEK_API_KEY` | — | 必填，否则 `agent.run` / `session.send_message` 返回配置错误 |
 | `SHIWAR_TRACE_ENABLED` | `true` | 是否写 trace |
 | `SHIWAR_TRACE_FILE` | `~/.shiwar/traces/core.jsonl` | trace 文件位置 |
 | `SHIWAR_TRACE_INCLUDE_LLM_PAYLOAD` | `true` | `false` 时 trace 只记条数/用量，不落完整 prompt |
 | `SHIWAR_PERMISSION_TIMEOUT_S` | `60` | 审批超时秒数；`0` = 不超时 |
 | `SHIWAR_PERMISSION_POLICY_FILE` | `~/.shiwar/policy.toml` | always 决策的持久化文件 |
+| `SHIWAR_COMPACT_AUTO_THRESHOLD` | `0.85` | 自动压缩阈值；`0` = 关闭 |
+| `SHIWAR_COMPACT_TOOL_RESULT_LIMIT` | `8000` | tool_result 超过该字符数时截断 |
+| `SHIWAR_COMPACT_TOOL_RESULT_KEEP` | `4000` | 截断后保留的前缀字符数 |
+| `SHIWAR_GLOBAL_CONTEXT_FILE` | `~/.shiwar/context.md` | Global 记忆文件；空字符串关闭该层 |
+| `SHIWAR_PROJECT_CONTEXT_FILE` | `.shiwar/context.md` | Project 记忆文件（相对 cwd）；空字符串关闭该层 |
 | `SHIWAR_CONFIG` | `~/.shiwar/config.toml` | 只能作为真实环境变量设置 |
 
 TOML 示例：
@@ -133,6 +142,9 @@ max_steps = 20
 llm_model = "deepseek-flash"
 trace_include_llm_payload = false
 permission_timeout_s = 60
+compact_auto_threshold = 0.85
+compact_tool_result_limit = 8000
+compact_tool_result_keep = 4000
 ```
 
 ---
@@ -143,17 +155,23 @@ permission_timeout_s = 60
 
 ```
 <workspace>/
+├── .shiwar/
+│   └── context.md              # Project 记忆（可选，手写）
 ├── runs/<run_id>/
-│   ├── events.jsonl          # 本次 run 的完整事件流
-│   └── tasks.json            # agent 用 task_* 工具创建的任务
+│   ├── events.jsonl            # 本次 run 的完整事件流
+│   ├── tasks.json              # agent 用 task_* 工具创建的任务
+│   └── summary_<ts>.md         # 非会话 run 的自动压缩摘要（可选）
 └── sessions/<sid>/
-    ├── meta.json             # id / mode / status / title / run_ids
-    ├── thread.jsonl          # 完整多轮对话（Anthropic messages 格式）
-    └── notes.md              # note_save 沉淀的持久事实
+    ├── meta.json               # id / mode / status / title / run_ids
+    ├── thread.jsonl            # 多轮对话历史记录
+    ├── thread_<ts>.jsonl.bak   # 每次压缩前自动备份的完整历史
+    ├── summary_<ts>.md         # 每次压缩的摘要原文
+    └── notes.md                # note_save 沉淀的持久事实
 ```
 
 另外：
 
+- `~/.shiwar/context.md`：Global 记忆（跨项目、跨会话，用户手写）。
 - `~/.shiwar/traces/core.jsonl`：系统级 trace。
 - `~/.shiwar/logs/core.log`：守护进程日志（可关闭）。
 - `~/.shiwar/policy.toml`：跨 session 的权限决策（`always_allow` / `always_deny`）。
@@ -229,9 +247,11 @@ src/shiwarcode/
 ├── core/                 # 守护进程
 │   ├── app.py            # CoreApp：注册 IPC handler、会话管理、停机
 │   ├── runner.py         # AgentRunner：构建工具表、执行一轮 run
-│   ├── loop.py           # AgentLoop：plan → act → observe
-│   ├── context.py        # ExecutionContext：消息历史 / 笔记 / 终态
-│   ├── session/          # 会话模型、文件存储、SessionManager
+│   ├── loop.py           # AgentLoop：plan → act → observe；自动压缩触发
+│   ├── context.py        # ExecutionContext：消息历史 / 三层记忆 / 终态
+│   ├── compact/          # L1 tool_result 截断 + L5 摘要压缩
+│   ├── memory/           # Global / Project 记忆文件加载
+│   ├── session/          # 会话模型、文件存储、SessionManager（含手动压缩）
 │   ├── permissions/      # 工具权限策略、policy.toml 持久化、审批挂起
 │   ├── tools/            # 工具基类、注册表、内置工具
 │   ├── bus/              # JSON-RPC 协议模型、EventBus、事件写盘
@@ -246,4 +266,5 @@ src/shiwarcode/
 
 - `tests/unit/`：不联网、不依赖 daemon，用 `tmp_path` 和假 provider。
 - `tests/integration/`：大部分会 spawn 真实 core 子进程；需要真实 API 的用例在没 key 时自动 skip。
-- 测试里 `isolated_env` 会把 cwd 切到临时目录，并把权限策略文件指到 tmp，不会污染仓库的 `runs/`、`sessions/` 或真实 home。
+- 测试里 `isolated_env` 会把 cwd 切到临时目录，并把权限策略文件、Global 记忆文件指到 tmp，不会污染仓库的 `runs/`、`sessions/` 或真实 home。
+- S6 相关用例集中在：`test_budget.py`、`test_compactor.py`、`test_memory_loader.py`、`test_session_store.py`（`write_compacted`）、`test_runner.py`（自动压缩落盘）、`test_loop.py`（触发条件）、`test_s6_compaction_ipc.py`。
