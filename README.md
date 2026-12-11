@@ -4,7 +4,6 @@
 
 - **两种使用方式**：`shiwar run` 跑一次性任务
 - `shiwar chat` / `shiwar-tui` 进行多轮会话
-- **长会话不撞墙**：分层记忆 + tool_result 截断 + LLM 摘要压缩，支持 `/compact` 手动压缩
 
 ---
 
@@ -63,7 +62,7 @@ SHIWAR_PORT=8000 uv run shiwar-core   # 临时换端口
 uv run shiwar --version              # 打印版本号
 uv run shiwar ping                   # 探测 core 是否存活，打印版本 / uptime / 延迟
 uv run shiwar run --goal "..."       # 一次性任务；实时流式打印 token 和工具调用
-uv run shiwar chat                   # 多轮交互会话；输入 /compact 手动压缩
+uv run shiwar chat                   # 多轮交互会话；支持 /skill、/compact
 uv run shiwar trace [RUN_ID]         # 查看 trace 时间线
 ```
 
@@ -94,19 +93,18 @@ uv run shiwar-tui --replay RUN_ID    # 连接时回放某次 run 的历史事件
 
 | 按键 | 作用 |
 |---|---|
-| `Enter` | 发送输入 |
+| `Enter` | 发送输入；补全弹窗打开时选中当前项 |
 | `Shift+Enter` / `Alt+Enter` / `Cmd+Enter` / `Ctrl+J` | 换行 |
 | `Ctrl+Q` | 退出（退出前尽力关闭会话） |
+| `/` | 打开 skill 补全（`↑/↓` 移动、`Tab` / `Enter` 选中、`Esc` 关闭） |
 | 鼠标点击工具块 | 展开 / 折叠完整的参数与输出 |
 | 审批时| 允许一次 / 总是允许 / 拒绝 / 总是拒绝（`↑/↓` + `Enter` 也可以） |
-
-输入 `/compact` 可手动压缩当前会话；状态栏右侧显示 `ctx:xx.x%`
 
 ---
 
 ## 配置
 
-优先级（低 → 高）：**字段默认值 < `~/.shiwar/config.toml` < `.env` < 真实环境变量**。
+优先级（低 → 高）： **字段默认值 < `~/.shiwar/config.toml` < `.env` < 真实环境变量**。
 
 环境变量统一带 `SHIWAR_` 前缀；TOML 里直接用字段名（如 `port`、`max_steps`）。`extra="forbid"`，出现未定义的键会直接启动失败。
 
@@ -120,6 +118,7 @@ uv run shiwar-tui --replay RUN_ID    # 连接时回放某次 run 的历史事件
 | `SHIWAR_MAX_STEPS` | `20` | 单次 run 最多循环步数 |
 | `SHIWAR_LLM_MODEL` | `deepseek-flash` | 也可用 `deepseek-v4-pro` |
 | `SHIWAR_LLM_CONTEXT_WINDOW` | `128000` | 上下文窗口大小，用于把 usage 换算成占用率 |
+| `SHIWAR_LLM_THINKING_BUDGET` | `1024` | extended thinking 预算；`0` = 关闭，必须小于 8192 |
 | `SHIWAR_DEEPSEEK_API_KEY` | — | 必填，否则 `agent.run` / `session.send_message` 返回配置错误 |
 | `SHIWAR_TRACE_ENABLED` | `true` | 是否写 trace |
 | `SHIWAR_TRACE_FILE` | `~/.shiwar/traces/core.jsonl` | trace 文件位置 |
@@ -131,6 +130,7 @@ uv run shiwar-tui --replay RUN_ID    # 连接时回放某次 run 的历史事件
 | `SHIWAR_COMPACT_TOOL_RESULT_KEEP` | `4000` | 截断后保留的前缀字符数 |
 | `SHIWAR_GLOBAL_CONTEXT_FILE` | `~/.shiwar/context.md` | Global 记忆文件；空字符串关闭该层 |
 | `SHIWAR_PROJECT_CONTEXT_FILE` | `.shiwar/context.md` | Project 记忆文件（相对 cwd）；空字符串关闭该层 |
+| `SHIWAR_MCP_SERVERS` | `[]` | MCP server 列表，JSON 数组；推荐在 TOML 里用 `[[mcp_servers]]` |
 | `SHIWAR_CONFIG` | `~/.shiwar/config.toml` | 只能作为真实环境变量设置 |
 
 TOML 示例：
@@ -145,6 +145,7 @@ permission_timeout_s = 60
 compact_auto_threshold = 0.85
 compact_tool_result_limit = 8000
 compact_tool_result_keep = 4000
+llm_thinking_budget = 1024
 ```
 
 ---
@@ -156,14 +157,21 @@ compact_tool_result_keep = 4000
 ```
 <workspace>/
 ├── .shiwar/
-│   └── context.md              # Project 记忆（可选，手写）
+│   ├── context.md              # Project 记忆（可选，手写）
+│   ├── agents/<name>.toml      # 项目级 Agent 角色（覆盖用户 / 内建）
+│   └── skills/
+│       ├── <name>.md           # 项目级 skill
+│       └── <name>/SKILL.md     # 目录式 skill
 ├── runs/<run_id>/
 │   ├── events.jsonl            # 本次 run 的完整事件流
 │   ├── tasks.json              # agent 用 task_* 工具创建的任务
 │   └── summary_<ts>.md         # 非会话 run 的自动压缩摘要（可选）
+├── runs/<child_run_id>/        # 子 Agent 的 run 目录，与父 run 平级
+│   ├── events.jsonl
+│   └── tasks.json
 └── sessions/<sid>/
     ├── meta.json               # id / mode / status / title / run_ids
-    ├── thread.jsonl            # 多轮对话历史记录
+    ├── thread.jsonl            # 多轮对话历史记录（包含 thinking 块）
     ├── thread_<ts>.jsonl.bak   # 每次压缩前自动备份的完整历史
     ├── summary_<ts>.md         # 每次压缩的摘要原文
     └── notes.md                # note_save 沉淀的持久事实
@@ -172,6 +180,8 @@ compact_tool_result_keep = 4000
 另外：
 
 - `~/.shiwar/context.md`：Global 记忆（跨项目、跨会话，用户手写）。
+- `~/.shiwar/agents/<name>.toml`：用户级 Agent 角色。
+- `~/.shiwar/skills/`：用户级 skill。
 - `~/.shiwar/traces/core.jsonl`：系统级 trace。
 - `~/.shiwar/logs/core.log`：守护进程日志（可关闭）。
 - `~/.shiwar/policy.toml`：跨 session 的权限决策（`always_allow` / `always_deny`）。
@@ -191,8 +201,97 @@ compact_tool_result_keep = 4000
 | `task_list` | — | 列出带状态标记的任务 |
 | `task_get` | `task_id` | 查看任务 JSON |
 | `note_save` | `content` | 仅会话 run 注册；把持久事实写入 `notes.md`，后续轮次注入 system prompt |
+| `spawn_agent` | `description`, `prompt`, `run_in_background`, `subagent_type` | 派生子 Agent；冷启动上下文，最大嵌套两层 |
+| `agent_result` | `run_id` | 查询后台子 Agent；同一次 run 内有效 |
+| `<server>__<tool>` | 由 MCP `tools/list` 决定 | MCP 工具，`server` 名只允许 `[A-Za-z0-9_-]` |
 
 
+---
+
+## Subagent
+
+`spawn_agent` 在**隔离的冷启动上下文**中派生子 Agent：孩子只看到传入的 `prompt`，看不到父对话。
+
+| 参数 | 说明 |
+|---|---|
+| `description` | 3–5 个词，显示在进度里 |
+| `prompt` | 完整任务描述；子 Agent 唯一能看到的输入 |
+| `run_in_background` | `true` 时立即返回 `run_id`，用 `agent_result` 轮询 |
+| `subagent_type` | 角色名；留空使用默认提示和子 Agent 默认工具集 |
+
+```toml
+# .shiwar/agents/tester.toml
+[agent]
+description = "测试 agent"
+system_prompt = """
+你是测试专家。只读取代码并设计测试用例。
+"""
+allowed_tools = ["read_file", "list_dir"]
+model = ""            # 留空复用父 provider；非空时按模型新建 provider
+```
+
+---
+
+## Skills
+
+Skill 是用 Markdown 写的可复用工作流。在会话里发 `/name args` 触发；`args` 会替换正文中的 `$ARGUMENTS`。
+
+文件位置（同名时项目 > 用户 > 内建）：
+
+```
+.shiwar/skills/<name>.md
+.shiwar/skills/<name>/SKILL.md
+~/.shiwar/skills/<name>.md
+~/.shiwar/skills/<name>/SKILL.md
+```
+
+示例：
+
+```markdown
+---
+name: review
+description: 对指定路径做代码审查
+allowed_tools:
+  - read_file
+  - list_dir
+  - bash
+---
+你是一位严格的代码审查员。请审查：$ARGUMENTS
+
+输出格式：
+## 严重
+## 建议
+## 可选
+```
+
+- `allowed_tools` 非空时，本次 run 的 registry 只保留这些工具；为空表示不限制。
+
+---
+
+## MCP
+
+通过 JSON-RPC 2.0 接入外部 MCP server，支持 `stdio` 与 `tcp`。配置写在 `~/.shiwar/config.toml`：
+
+```toml
+[[mcp_servers]]
+name = "filesystem"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+env = { SOME_TOKEN = "..." }
+
+[[mcp_servers]]
+name = "local"
+transport = "tcp"
+host = "127.0.0.1"
+port = 3100
+```
+
+也可以用环境变量传 JSON：
+
+```bash
+SHIWAR_MCP_SERVERS='[{"name":"filesystem","command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","."]}]'
+```
 ---
 
 ## 权限审批
@@ -204,6 +303,8 @@ compact_tool_result_keep = 4000
 - `bash` 命令里出现绝对路径、`~`、`..`、盘符、UNC、`%USERPROFILE%`、`$env:` 或显式 `cd` 时，**强制每次审批**，即使之前选过“总是允许”。
 - `always_allow` / `always_deny` 同时写 session 内存和 `~/.shiwar/policy.toml`；`allow_once` / `deny_once` 只对本次生效。
 - 审批超时（默认 60 秒，`permission_timeout_s=0` 表示不超时）按拒绝处理；会话关闭时挂起的审批也会被拒绝。
+- `spawn_agent` 默认 ASK；`agent_result` 只读查询，默认 ALLOW。
+- MCP 工具以及其它未登记工具默认 ASK；`always_allow` 后同样持久化。
 
 `policy.toml` 示例：
 
@@ -251,11 +352,15 @@ src/shiwarcode/
 │   ├── context.py        # ExecutionContext：消息历史 / 三层记忆 / 终态
 │   ├── compact/          # L1 tool_result 截断 + L5 摘要压缩
 │   ├── memory/           # Global / Project 记忆文件加载
-│   ├── session/          # 会话模型、文件存储、SessionManager（含手动压缩）
+│   ├── session/          # 会话模型、文件存储、SessionManager（含手动压缩和 /skill）
 │   ├── permissions/      # 工具权限策略、policy.toml 持久化、审批挂起
-│   ├── tools/            # 工具基类、注册表、内置工具
+│   ├── agents/           # AgentProfile：TOML 角色配置 + 内建 planner/executor/reviewer
+│   ├── skills/           # SkillLoader：Markdown + frontmatter + $ARGUMENTS
+│   ├── subagent/         # spawn_agent / agent_result / BackgroundTaskRegistry
+│   ├── mcp/              # JSON-RPC 客户端、McpTool、server 生命周期
+│   ├── tools/            # 工具基类、注册表、内置工具、factory.py（根/子 Agent 共用）
 │   ├── bus/              # JSON-RPC 协议模型、EventBus、事件写盘
-│   ├── llm/              # LLMProvider 协议与 DeepSeek 实现
+│   ├── llm/              # LLMProvider 协议与 DeepSeek 实现（含 thinking）
 │   ├── trace/            # trace 记录与 TracingProvider
 │   └── transport/        # SocketServer / SocketClient / 广播
 ├── cli/                  # shiwar 命令行
@@ -267,4 +372,3 @@ src/shiwarcode/
 - `tests/unit/`：不联网、不依赖 daemon，用 `tmp_path` 和假 provider。
 - `tests/integration/`：大部分会 spawn 真实 core 子进程；需要真实 API 的用例在没 key 时自动 skip。
 - 测试里 `isolated_env` 会把 cwd 切到临时目录，并把权限策略文件、Global 记忆文件指到 tmp，不会污染仓库的 `runs/`、`sessions/` 或真实 home。
-- S6 相关用例集中在：`test_budget.py`、`test_compactor.py`、`test_memory_loader.py`、`test_session_store.py`（`write_compacted`）、`test_runner.py`（自动压缩落盘）、`test_loop.py`（触发条件）、`test_s6_compaction_ipc.py`。
