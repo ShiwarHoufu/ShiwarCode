@@ -54,7 +54,7 @@ class Settings(BaseSettings):
     # 模型上下文窗口大小，用于把 usage 换算成上下文占用率（context_pct）
     llm_context_window: int = Field(default=128_000, ge=1_000)
     # extended thinking 的预算；0 = 关闭。必须小于 max_tokens（provider 里固定 8192）
-    llm_thinking_budget: int = Field(default=0, ge=0, lt=8192)
+    llm_thinking_budget: int = Field(default=1024, ge=0, lt=8192)
 
     # ---- trace（系统级统一时间线，调试用）----
     trace_enabled: bool = True

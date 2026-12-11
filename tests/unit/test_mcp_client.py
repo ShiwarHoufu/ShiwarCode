@@ -48,9 +48,10 @@ async def test_rpc_error_includes_code() -> None:
 
 
 async def test_read_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(client_module, "_READ_TIMEOUT_S", 0.05)
     client = McpClient()
     await client.connect_stdio(sys.executable, [str(_FIXTURE)])
+    # 握手完成后再缩短超时，避免进程启动时间把 initialize 拖超时
+    monkeypatch.setattr(client_module, "_READ_TIMEOUT_S", 0.05)
     try:
         with pytest.raises(McpServerUnavailableError, match="timeout"):
             await client.call_tool("hang", {})

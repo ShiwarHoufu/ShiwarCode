@@ -6,7 +6,7 @@ from typing import Any
 
 import anthropic
 import pytest
-from anthropic.types import TextBlock, ToolUseBlock, Usage
+from anthropic.types import TextBlock, ThinkingBlock, ToolUseBlock, Usage
 from pydantic import BaseModel
 
 from shiwarcode.core.bus.event_bus import EventBus
@@ -371,3 +371,60 @@ def test_missing_api_key_raises() -> None:
 def test_empty_api_key_raises() -> None:
     with pytest.raises(RuntimeError, match="SHIWAR_DEEPSEEK_API_KEY"):
         DeepSeekProvider("deepseek-flash", api_key="")
+
+
+# budget > 0 时请求开启 thinking
+async def test_chat_enables_thinking_with_budget() -> None:
+    client = _FakeClient(_FakeStream([], _final([])))
+    await DeepSeekProvider(
+        "deepseek-flash", client=client, thinking_budget=2048
+    ).chat(messages=[], tool_schemas=[], bus=EventBus(), run_id="r1")
+    assert client.messages.kwargs["thinking"] == {
+        "type": "enabled",
+        "budget_tokens": 2048,
+    }
+
+
+# budget 必须落在 [0, max_tokens)
+@pytest.mark.parametrize("budget", [-1, 8192, 10_000])
+def test_invalid_thinking_budget_raises(budget: int) -> None:
+    with pytest.raises(ValueError, match="thinking_budget"):
+        DeepSeekProvider("deepseek-flash", client=object(), thinking_budget=budget)
+
+
+# thinking 块随 content 原样保留，并在下一轮 messages 里原样回传
+async def test_thinking_blocks_are_preserved_and_replayed() -> None:
+    thinking = ThinkingBlock(thinking="inspect the repo", signature="sig-1", type="thinking")
+    client = _FakeClient(_FakeStream([], _final([thinking, _text("done")])))
+    provider = DeepSeekProvider("deepseek-flash", client=client, thinking_budget=1024)
+
+    response = await provider.chat(
+        messages=[{"role": "user", "content": "g"}],
+        tool_schemas=[],
+        bus=EventBus(),
+        run_id="r1",
+    )
+    assert response.content == [
+        {"type": "thinking", "thinking": "inspect the repo", "signature": "sig-1"},
+        {"type": "text", "text": "done"},
+    ]
+
+    # 模拟 loop 把 assistant content 原样追加，然后带着 thinking 再请求一次
+    next_client = _FakeClient(_FakeStream([], _final([])))
+    next_provider = DeepSeekProvider(
+        "deepseek-flash", client=next_client, thinking_budget=1024
+    )
+    messages = [
+        {"role": "assistant", "content": response.content},
+        {"role": "user", "content": "continue"},
+    ]
+    await next_provider.chat(
+        messages=messages, tool_schemas=[], bus=EventBus(), run_id="r1"
+    )
+
+    sent = next_client.messages.kwargs["messages"]
+    assert sent[0]["content"][0] == {
+        "type": "thinking",
+        "thinking": "inspect the repo",
+        "signature": "sig-1",
+    }

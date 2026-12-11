@@ -33,6 +33,7 @@ def build_provider(config: Settings, model: str | None = None) -> DeepSeekProvid
         model or config.llm_model,
         api_key=key.get_secret_value() if key else None,
         context_window=config.llm_context_window,
+        thinking_budget=config.llm_thinking_budget,
     )
 
 

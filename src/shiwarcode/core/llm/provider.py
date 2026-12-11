@@ -26,6 +26,7 @@ class DeepSeekProvider:
         *,
         client: Any = None,
         context_window: int = 128_000,
+        thinking_budget: int = 0,
     ) -> None:
         if client is None:
             if not api_key:
@@ -40,8 +41,11 @@ class DeepSeekProvider:
             self._client = client
         if context_window <= 0:
             raise ValueError("context_window must be positive")
+        if thinking_budget < 0 or thinking_budget >= _MAX_TOKENS:
+            raise ValueError("thinking_budget must be in [0, max_tokens)")
         self._model = model
         self._context_window = context_window
+        self._thinking_budget = thinking_budget
 
     # 流式调用 DeepSeek，逐 token 发布事件并返回完整响应
     async def chat(
@@ -61,8 +65,12 @@ class DeepSeekProvider:
             "max_tokens": _MAX_TOKENS,
             "system": system or DEFAULT_SYSTEM_PROMPT,
             "messages": messages,
-            # S1 不启用思考模式；S7 打开后 content 里的 thinking 块同样要原样回放
-            "thinking": {"type": "disabled"},
+            # 0 = 关闭；开启时 thinking 块会随 content 原样回放给下一轮
+            "thinking": (
+                {"type": "enabled", "budget_tokens": self._thinking_budget}
+                if self._thinking_budget > 0
+                else {"type": "disabled"}
+            ),
         }
         if tool_schemas:
             kwargs["tools"] = tool_schemas
