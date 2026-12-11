@@ -356,7 +356,13 @@ def test_mcp_servers_default_empty() -> None:
     assert Settings().mcp_servers == []
 
 
-def test_llm_thinking_budget_default_zero() -> None:
+def test_llm_thinking_budget_default() -> None:
+    assert Settings().llm_thinking_budget == 1024
+
+
+# 显式设 0 可以关闭 thinking
+def test_llm_thinking_budget_can_be_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_LLM_THINKING_BUDGET", "0")
     assert Settings().llm_thinking_budget == 0
 
 

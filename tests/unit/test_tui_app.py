@@ -16,8 +16,11 @@ from shiwarcode.core.bus.events import (
     RunFinishedEvent,
     RunStartedEvent,
     SessionWaitingForInputEvent,
+    SkillInvokedEvent,
     StepFinishedEvent,
     StepStartedEvent,
+    SubagentFinishedEvent,
+    SubagentStartedEvent,
     ToolCallFailedEvent,
     ToolCallFinishedEvent,
     ToolCallStartedEvent,
@@ -29,6 +32,7 @@ from shiwarcode.tui.widgets import (
     LLMStreamBlock,
     PermissionBlock,
     PermissionSelect,
+    SlashCompleteWidget,
     ToolCallBlock,
     _param_summary,
 )
@@ -737,3 +741,86 @@ async def test_chat_text_area_key_handling(free_port: int) -> None:
 
         assert prompt.text == "hello"
         assert _lines(app)[-1] == "agent busy or disconnected"
+
+
+# skill 调用单独打一行
+async def test_skill_event_renders_a_line(free_port: int) -> None:
+    app = ShiwarTuiApp("127.0.0.1", free_port)
+    async with app.run_test():
+        await app._handle_event(SkillInvokedEvent(skill_name="review", arguments="src/"))
+        assert _lines(app) == ["▶ skill /review  src/"]
+
+
+# 子 Agent 的 step / usage 被过滤，只留开始和结束两行
+async def test_subagent_events_render_nested_progress(free_port: int) -> None:
+    app = ShiwarTuiApp("127.0.0.1", free_port)
+    async with app.run_test():
+        await app._handle_event(
+            SubagentStartedEvent(
+                run_id="child1234", parent_run_id="r1", description="plan"
+            )
+        )
+        await app._handle_event(StepStartedEvent(run_id="child1234", step=1))
+        await app._handle_event(StepFinishedEvent(run_id="child1234", step=1))
+        await app._handle_event(
+            LlmUsageEvent(
+                run_id="child1234",
+                input_tokens=1,
+                output_tokens=2,
+                cache_read_input_tokens=0,
+                cache_creation_input_tokens=0,
+            )
+        )
+        await app._handle_event(
+            SubagentFinishedEvent(
+                run_id="child1234",
+                parent_run_id="r1",
+                status="success",
+                elapsed_ms=1200,
+            )
+        )
+
+        assert _lines(app) == [
+            "┌─ plan  child123",
+            "└─ ✓  plan  1.2s",
+        ]
+
+
+# 失败的子 Agent 显示 ✗ 和失败原因
+async def test_failed_subagent_shows_reason(free_port: int) -> None:
+    app = ShiwarTuiApp("127.0.0.1", free_port)
+    async with app.run_test():
+        await app._handle_event(
+            SubagentStartedEvent(
+                run_id="child1234", parent_run_id="r1", description="run plan"
+            )
+        )
+        await app._handle_event(
+            SubagentFinishedEvent(
+                run_id="child1234",
+                parent_run_id="r1",
+                status="failed",
+                reason="llm_error",
+                elapsed_ms=500,
+            )
+        )
+        assert _lines(app) == ["┌─ run plan  child123", "└─ ✗  run plan  0.5s  llm_error"]
+
+
+# 输入 / 时弹出补全框；过滤后选中会把命令填回输入框
+async def test_slash_popup_filters_and_fills_prompt(free_port: int) -> None:
+    app = ShiwarTuiApp("127.0.0.1", free_port)
+    app._slash_items = [
+        ("compact", "compress context window"),
+        ("review", "review code"),
+        ("init", "init project"),
+    ]
+    async with app.run_test():
+        await app.on_chat_text_area_slash_changed(ChatTextArea.SlashChanged("re"))
+
+        popup = app.query_one(SlashCompleteWidget)
+        assert popup.has_selection()
+
+        app.on_slash_complete_widget_selected(SlashCompleteWidget.Selected("review"))
+        prompt = app.query_one("#prompt", ChatTextArea)
+        assert prompt.text == "/review "

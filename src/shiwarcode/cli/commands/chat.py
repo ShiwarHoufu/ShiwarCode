@@ -13,6 +13,9 @@ from shiwarcode.core.bus.events import (
     PermissionRequestedEvent,
     SessionClosedEvent,
     SessionWaitingForInputEvent,
+    SkillInvokedEvent,
+    SubagentFinishedEvent,
+    SubagentStartedEvent,
     ToolCallFailedEvent,
     ToolCallStartedEvent,
 )
@@ -28,6 +31,8 @@ _TOPICS = [
     "llm.usage",
     "permission.*",
     "context.*",
+    "skill.*",
+    "subagent.*",
 ]
 
 _DECISION_MAP: dict[str, str] = {
@@ -86,6 +91,20 @@ class ChatPrinter:
                     f"[compact] context compacted  original≈{event.original_tokens} "
                     f"→ summary={event.summary_tokens} tokens"
                 )
+        elif isinstance(event, SkillInvokedEvent):
+            self.ensure_newline()
+            suffix = f" {event.arguments}" if event.arguments else ""
+            print(f"[skill] /{event.skill_name}{suffix}")
+        elif isinstance(event, SubagentStartedEvent):
+            self.ensure_newline()
+            print(f"[subagent] ┌─ {event.description}  {event.run_id[:8]}")
+        elif isinstance(event, SubagentFinishedEvent):
+            self.ensure_newline()
+            mark = "✓" if event.status == "success" else "✗"
+            print(
+                f"[subagent] └─ {mark} {event.status}  "
+                f"{event.elapsed_ms / 1000:.1f}s"
+            )
         elif isinstance(event, SessionWaitingForInputEvent):
             self.ensure_newline()
             self.pending_permission_id = None

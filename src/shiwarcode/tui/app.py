@@ -20,8 +20,11 @@ from shiwarcode.core.bus.events import (
     RunStartedEvent,
     SessionClosedEvent,
     SessionWaitingForInputEvent,
+    SkillInvokedEvent,
     StepFinishedEvent,
     StepStartedEvent,
+    SubagentFinishedEvent,
+    SubagentStartedEvent,
     ToolCallFailedEvent,
     ToolCallFinishedEvent,
     ToolCallStartedEvent,
@@ -32,6 +35,7 @@ from shiwarcode.tui.widgets import (
     LLMStreamBlock,
     PermissionBlock,
     PermissionSelect,
+    SlashCompleteWidget,
     ToolCallBlock,
 )
 
@@ -43,6 +47,8 @@ _TOPICS = [
     "llm.*",
     "permission.*",
     "context.*",
+    "skill.*",
+    "subagent.*",
 ]
 _RECONNECT_DELAY = 2.0
 
@@ -61,8 +67,14 @@ class ShiwarTuiApp(App[None]):
         padding: 0 1;
     }
     #log-view { height: 1fr; }
+    #banner { height: auto; padding: 1 2 0 2; }
     Static.log-line { padding: 0 2; }
     """
+
+    _BANNER = (
+        "[bold cyan]ShiwarCode[/bold cyan]  [dim]local coding agent[/dim]\n"
+        "[dim]输入消息开始对话  ·  键入 / 触发 skill  ·  Ctrl+Q 退出[/dim]"
+    )
 
     # 初始化连接参数、当前的 LLM 流式块和还没结束的工具调用块
     def __init__(self, host: str, port: int, replay_run_id: str | None = None) -> None:
@@ -79,10 +91,17 @@ class ShiwarTuiApp(App[None]):
         self._busy = False
         self._header_state = "connecting"
         self._last_context_pct: float = 0.0
+        # 斜杠补全候选：本地 /compact + core 返回的 skill
+        self._slash_items: list[tuple[str, str]] = [
+            ("compact", "compress context window")
+        ]
+        # 正在运行的子 Agent：run_id -> description，用于嵌套渲染和过滤噪音事件
+        self._subagent_run_ids: dict[str, str] = {}
 
-    # 构建界面：顶部状态栏 + 滚动的日志视图 + 底部输入框
+    # 构建界面：顶部状态栏 + banner + 滚动的日志视图 + 底部输入框
     def compose(self) -> ComposeResult:
         yield Label("● connecting...", id="status")
+        yield Static(self._BANNER, id="banner")
         yield VerticalScroll(id="log-view")
         yield ChatTextArea(id="prompt", show_line_numbers=False)
 
@@ -93,6 +112,65 @@ class ShiwarTuiApp(App[None]):
         if prompt is not None:
             prompt.disabled = True
             prompt.border_title = "connecting..."
+
+    # 构建斜杠命令候选：本地 /compact + core 返回的 skill
+    @staticmethod
+    def _skill_items(raw: list[dict[str, Any]]) -> list[tuple[str, str]]:
+        items: list[tuple[str, str]] = [("compact", "compress context window")]
+        for skill in raw:
+            name = str(skill.get("name", "")).strip()
+            if not name:
+                continue
+            description = str(skill.get("description", "")).splitlines()
+            first = description[0].strip() if description else ""
+            if len(first) > 60:
+                first = first[:57] + "..."
+            items.append((name, first))
+        return items
+
+    # 从 core 拉取 skill 列表；失败时保留 /compact
+    async def _load_skills(self, client: SocketClient) -> None:
+        try:
+            result = await client.send_command(
+                "skill.list", {"type": "skill.list"}, timeout=5.0
+            )
+        except (IpcError, OSError, RuntimeError):
+            return
+        raw = result.get("skills", [])
+        if isinstance(raw, list):
+            skills = [item for item in raw if isinstance(item, dict)]
+            self._slash_items = self._skill_items(skills)
+
+    # 根据 / 前缀挂载、更新或移除补全弹窗
+    async def on_chat_text_area_slash_changed(
+        self, event: ChatTextArea.SlashChanged
+    ) -> None:
+        if event.query is None:
+            self._remove_slash_popup()
+            return
+        try:
+            popup = self.query_one(SlashCompleteWidget)
+        except NoMatches:
+            popup = SlashCompleteWidget(self._slash_items)
+            await self.mount(popup, before="#prompt")
+        popup.set_query(event.query)
+
+    # 选中补全项后把 /{name} 填回输入框
+    def on_slash_complete_widget_selected(
+        self, event: SlashCompleteWidget.Selected
+    ) -> None:
+        prompt = self._prompt()
+        if prompt is not None:
+            prompt.text = f"/{event.skill_name} "
+            prompt.move_cursor(prompt.document.end)
+        self._remove_slash_popup()
+
+    # 移除补全弹窗（不存在时静默）
+    def _remove_slash_popup(self) -> None:
+        try:
+            self.query_one(SlashCompleteWidget).remove()
+        except NoMatches:
+            pass
 
     # 安全获取输入框；组件测试里未挂载时返回 None
     def _prompt(self) -> ChatTextArea | None:
@@ -394,6 +472,7 @@ class ShiwarTuiApp(App[None]):
                     "session.create", {"type": "session.create", "mode": "chat"}
                 )
                 self._session_id = str(created["session_id"])
+                await self._load_skills(client)
                 prompt = self._prompt()
                 if prompt is not None:
                     prompt.disabled = False
@@ -415,6 +494,8 @@ class ShiwarTuiApp(App[None]):
                 self._session_id = None
                 self._busy = False
                 self._last_context_pct = 0.0
+                self._subagent_run_ids.clear()
+                self._remove_slash_popup()
                 self._break_llm()  # 断线后收到的第一个 token 另起一块，不接在半句话后面
                 await self._clear_permissions()
                 prompt = self._prompt()
@@ -473,6 +554,47 @@ class ShiwarTuiApp(App[None]):
             self._update_header("disconnected")
             return
 
+        # 子 Agent 的 step / usage 不进父视图；嵌套进度由 subagent.* 事件表示
+        if isinstance(event, (StepStartedEvent, StepFinishedEvent, LlmUsageEvent)):
+            if event.run_id in self._subagent_run_ids:
+                return
+
+        # skill 调用单独一行
+        if isinstance(event, SkillInvokedEvent):
+            args = event.arguments.strip()
+            skill_line = Text.assemble(("▶ skill ", "bold cyan"), f"/{event.skill_name}")
+            if args:
+                skill_line.append(f"  {args}", style="dim")
+            await self._append(Static(skill_line, classes="log-line"))
+            return
+
+        # 子 Agent 开始：记录 run_id，后续工具块缩进显示
+        if isinstance(event, SubagentStartedEvent):
+            self._subagent_run_ids[event.run_id] = event.description
+            short_id = event.run_id[:8]
+            started_line = Text.assemble(
+                ("┌─ ", "dim"),
+                (event.description, "cyan"),
+                (f"  {short_id}", "dim"),
+            )
+            await self._append(Static(started_line, classes="log-line"))
+            return
+
+        # 子 Agent 结束：带状态和耗时
+        if isinstance(event, SubagentFinishedEvent):
+            description = self._subagent_run_ids.pop(event.run_id, "")
+            success = event.status == "success"
+            finished_line = Text.assemble(
+                ("└─ ", "dim"),
+                ("✓" if success else "✗", "bold green" if success else "bold red"),
+                f"  {description}",
+                (f"  {event.elapsed_ms / 1000:.1f}s", "dim"),
+            )
+            if event.reason:
+                finished_line.append(f"  {event.reason}", style="red")
+            await self._append(Static(finished_line, classes="log-line"))
+            return
+
         # 每一行都用 Text 拼：Text 不会被当成 Rich 标记解析，token 里出现 [bold] 也不会出问题
         line: Text | None = None
         if isinstance(event, RunStartedEvent):
@@ -482,6 +604,9 @@ class ShiwarTuiApp(App[None]):
         elif isinstance(event, ToolCallStartedEvent):
             # 工具调用是一块可展开的 widget：先挂上，等 finished / failed 再回填结果
             new_block = ToolCallBlock(event.tool_name, event.params)
+            if event.run_id in self._subagent_run_ids:
+                # 子 Agent 的工具块缩进，和父 Agent 区分开
+                new_block.styles.padding = (0, 2, 0, 6)
             self._pending_tool_blocks[event.tool_use_id] = new_block
             await self._append(new_block)
         elif isinstance(event, ToolCallFinishedEvent):

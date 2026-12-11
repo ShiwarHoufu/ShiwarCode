@@ -15,6 +15,9 @@ from shiwarcode.core.bus.events import (
     PermissionDeniedEvent,
     PermissionRequestedEvent,
     SessionWaitingForInputEvent,
+    SkillInvokedEvent,
+    SubagentFinishedEvent,
+    SubagentStartedEvent,
 )
 from shiwarcode.core.config import Settings
 from shiwarcode.core.transport.socket_client import IpcError
@@ -403,3 +406,30 @@ def test_main_dispatches_chat_to_cmd_chat(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(sys, "argv", ["shiwar", "chat"])
     main_module.main()
     assert calls == [True]
+
+
+# skill / subagent 事件各打印一行
+async def test_printer_prints_skill_and_subagent_events(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    printer = ChatPrinter()
+
+    await printer.handle(SkillInvokedEvent(skill_name="review", arguments="src/"))
+    await printer.handle(
+        SubagentStartedEvent(
+            run_id="child1234", parent_run_id="r1", description="plan"
+        )
+    )
+    await printer.handle(
+        SubagentFinishedEvent(
+            run_id="child1234",
+            parent_run_id="r1",
+            status="success",
+            elapsed_ms=1200,
+        )
+    )
+
+    out = capsys.readouterr().out
+    assert "[skill] /review src/" in out
+    assert "[subagent] ┌─ plan  child123" in out
+    assert "[subagent] └─ ✓ success  1.2s" in out

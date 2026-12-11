@@ -5,6 +5,7 @@ from rich.markdown import Markdown
 from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
+from textual.css.query import NoMatches
 from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Static, TextArea
@@ -288,6 +289,90 @@ class PermissionSelect(Static):
         self.post_message(self.Decided(self, self._tool_use_id, decision))
 
 
+class SlashCompleteWidget(Static):
+    """输入 / 时显示可用命令，支持过滤、上下移动与选中。"""
+
+    can_focus = False
+
+    DEFAULT_CSS = """
+    SlashCompleteWidget {
+        height: auto;
+        max-height: 12;
+        padding: 0 1;
+        margin: 0 2;
+        background: $surface;
+        border: round $surface-lighten-2;
+    }
+    """
+
+    # 用户选中某条命令时发布
+    class Selected(Message):
+        def __init__(self, skill_name: str) -> None:
+            self.skill_name = skill_name
+            super().__init__()
+
+    # 初始化，接收全量 (name, description) 列表
+    def __init__(self, items: list[tuple[str, str]]) -> None:
+        super().__init__("")
+        self._all_items = list(items)
+        self._filtered = list(items)
+        self._cursor = 0
+
+    # 根据查询字符串筛选列表，重置光标并重新渲染
+    def set_query(self, query: str) -> None:
+        lowered = query.lower()
+        self._filtered = [
+            (name, desc) for name, desc in self._all_items if not lowered or lowered in name.lower()
+        ]
+        self._cursor = min(self._cursor, max(0, len(self._filtered) - 1))
+        if self.is_attached:
+            self._redraw()
+
+    # 向上移动光标并重新渲染
+    def move_up(self) -> None:
+        if self._filtered:
+            self._cursor = (self._cursor - 1) % len(self._filtered)
+            self._redraw()
+
+    # 向下移动光标并重新渲染
+    def move_down(self) -> None:
+        if self._filtered:
+            self._cursor = (self._cursor + 1) % len(self._filtered)
+            self._redraw()
+
+    # 选中当前光标项并发布 Selected 消息
+    def select_current(self) -> None:
+        if self._filtered:
+            self.post_message(self.Selected(self._filtered[self._cursor][0]))
+
+    # 返回当前是否有可选项
+    def has_selection(self) -> bool:
+        return bool(self._filtered)
+
+    def on_mount(self) -> None:
+        self._redraw()
+
+    # 渲染筛选后的命令列表；用 Text 拼接，描述里的方括号不会被当成 markup
+    def _redraw(self) -> None:
+        if not self._filtered:
+            self.update(Text("  no matching commands", style="dim"))
+            return
+
+        lines = Text()
+        for index, (name, description) in enumerate(self._filtered):
+            if index == self._cursor:
+                lines.append("  ❯ ", style="bold cyan")
+                lines.append(f"/{name}", style="bold cyan")
+            else:
+                lines.append("    ", style="")
+                lines.append(f"/{name}", style="cyan")
+            if description:
+                lines.append(f"  {description}", style="dim")
+            lines.append("\n")
+        lines.append("  ↑↓ navigate   tab/enter select   esc dismiss", style="dim")
+        self.update(lines)
+
+
 class ChatTextArea(TextArea):
     """Enter 提交；Cmd/Shift/Alt+Enter 换行。"""
 
@@ -314,12 +399,36 @@ class ChatTextArea(TextArea):
             self.value = area.text
             super().__init__()
 
-    # Enter 提交；Cmd/Shift/Alt+Enter 插入换行；其余按键交回 TextArea
+    # 文本以 / 开头且没有空格时发布查询串；None 表示收起补全弹窗
+    class SlashChanged(Message):
+        def __init__(self, query: str | None) -> None:
+            self.query = query
+            super().__init__()
+
+    # 文本变化时检测 / 前缀，通知宿主 App 更新补全弹窗
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        text = self.text
+        if text.startswith("/") and " " not in text:
+            self.post_message(self.SlashChanged(text[1:]))
+        else:
+            self.post_message(self.SlashChanged(None))
+
+    # Enter 提交；↑↓/Tab/Esc 路由到补全弹窗；Cmd/Shift/Alt+Enter 插入换行
     async def _on_key(self, event: events.Key) -> None:
         key = event.key
+
+        popup: SlashCompleteWidget | None
+        try:
+            popup = self.app.query_one(SlashCompleteWidget)
+        except NoMatches:
+            popup = None
+
         if key == "enter":
             event.stop()
             event.prevent_default()
+            if popup is not None and popup.has_selection():
+                popup.select_current()
+                return
             if self.text.strip():
                 self.post_message(self.Submitted(self))
             return
@@ -329,4 +438,25 @@ class ChatTextArea(TextArea):
             if not self.read_only:
                 self.insert("\n")
             return
+        if popup is not None:
+            if key == "up":
+                event.stop()
+                event.prevent_default()
+                popup.move_up()
+                return
+            if key == "down":
+                event.stop()
+                event.prevent_default()
+                popup.move_down()
+                return
+            if key == "tab":
+                event.stop()
+                event.prevent_default()
+                popup.select_current()
+                return
+            if key == "escape":
+                event.stop()
+                event.prevent_default()
+                self.post_message(self.SlashChanged(None))
+                return
         await super()._on_key(event)
