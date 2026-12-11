@@ -96,6 +96,7 @@ class AgentLoop:
 
         # 终止判断：end_turn 优先于 max_steps
         if response.stop_reason == "end_turn":
+            context.result = response.text or ""
             context.mark_success()
         elif response.stop_reason != "tool_use":
             # max_tokens / refusal / stop_sequence 等：工具调用可能被截断，不执行

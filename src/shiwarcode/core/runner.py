@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
 
 from shiwarcode.core.bus.event_bus import EventBus, EventHandler
@@ -15,28 +16,20 @@ from shiwarcode.core.permissions.manager import PermissionManager
 from shiwarcode.core.runs import RUNS_DIR, ensure_run_dir, events_file, new_run_id
 from shiwarcode.core.session.model import Session
 from shiwarcode.core.session.store import SessionStore
+from shiwarcode.core.subagent.registry import BackgroundTaskRegistry
 from shiwarcode.core.task.manager import TaskManager
-from shiwarcode.core.tools.builtin import (
-    BashTool,
-    ListDirTool,
-    NoteSaveTool,
-    ReadFileTool,
-    TaskCreateTool,
-    TaskGetTool,
-    TaskListTool,
-    TaskUpdateTool,
-    WriteFileTool,
-)
+from shiwarcode.core.tools.factory import RegistryOptions, build_registry
 from shiwarcode.core.tools.registry import ToolRegistry
 from shiwarcode.core.trace.provider import TracingProvider
 from shiwarcode.core.trace.writer import TraceWriter
 
 
 # 用配置里的模型和 API key 构造 DeepSeek provider；runner 和手动压缩共用
-def build_provider(config: Settings) -> DeepSeekProvider:
+# model 非空时覆盖配置里的默认模型（供 AgentProfile.model 使用）
+def build_provider(config: Settings, model: str | None = None) -> DeepSeekProvider:
     key = config.deepseek_api_key
     return DeepSeekProvider(
-        config.llm_model,
+        model or config.llm_model,
         api_key=key.get_secret_value() if key else None,
         context_window=config.llm_context_window,
     )
@@ -62,8 +55,14 @@ class AgentRunner:
         self._runs_dir = runs_dir or RUNS_DIR
         self._trace = trace
         self._permission_manager = permission_manager
+        # 跨本轮所有子 Agent 共享的后台任务注册表；runner 每个 run 新建一次
+        self._task_registry = BackgroundTaskRegistry()
+        # 注入 provider 时（测试）不按角色 model 新建；生产环境才让 model 字段生效
+        self._provider_factory: Callable[[str], LLMProvider] | None = (
+            None if provider is not None else self._provider_for_model
+        )
 
-    # 构建工具注册表：四个执行工具都以当前工作目录为根，四个任务工具共享同一个 TaskManager
+    # 构建工具注册表；具体逻辑在 tools.factory，根 Agent 与子 Agent 共用
     # 注册顺序固定：tool_schemas() 按注册顺序返回，前缀稳定，模型的缓存才稳定
     def _build_registry(
         self,
@@ -72,21 +71,41 @@ class AgentRunner:
         session: Session | None = None,
         store: SessionStore | None = None,
         run_id: str | None = None,
+        tool_whitelist: list[str] | None = None,
+        provider: LLMProvider | None = None,
+        bus: EventBus | None = None,
     ) -> ToolRegistry:
-        root = Path.cwd()
-        registry = ToolRegistry()
-        registry.register(ReadFileTool(root))
-        registry.register(WriteFileTool(root))
-        registry.register(ListDirTool(root))
-        registry.register(BashTool(root))
-        registry.register(TaskCreateTool(task_manager))
-        registry.register(TaskUpdateTool(task_manager))
-        registry.register(TaskListTool(task_manager))
-        registry.register(TaskGetTool(task_manager))
-        # 会话专用的工具放在最后，前八个工具的前缀保持不变
-        if session is not None and store is not None and run_id is not None:
-            registry.register(NoteSaveTool(store, session.id, run_id))
-        return registry
+        return build_registry(
+            RegistryOptions(
+                root=Path.cwd(),
+                task_manager=task_manager,
+                scope="root",
+                depth=0,
+                tool_whitelist=tool_whitelist,
+                session=session,
+                store=store,
+                run_id=run_id or "",
+                session_id=session.id if session is not None else "",
+                provider=provider,
+                bus=bus,
+                permission_manager=self._permission_manager,
+                task_registry=self._task_registry,
+                runs_dir=self._runs_dir,
+                max_steps=self._config.max_steps,
+                provider_factory=self._provider_factory,
+            )
+        )
+
+    # 按角色配置里的 model 新建 provider；trace 开启时同样包一层
+    def _provider_for_model(self, model: str) -> LLMProvider:
+        provider: LLMProvider = build_provider(self._config, model)
+        if self._trace is not None:
+            provider = TracingProvider(
+                provider,
+                self._trace,
+                include_payload=self._config.trace_include_llm_payload,
+            )
+        return provider
 
     # 执行一次完整的 agent run，返回 run 目录；run.finished 在任何路径下都会发布
     async def run(
@@ -96,6 +115,8 @@ class AgentRunner:
         run_id: str | None = None,
         session: Session | None = None,
         store: SessionStore | None = None,
+        system_prompt_override: str | None = None,
+        tool_whitelist: list[str] | None = None,
     ) -> Path:
         # 先构造 provider：缺 API key 时在产生任何副作用（建 run 目录）之前就失败
         provider: LLMProvider = self._provider or build_provider(self._config)
@@ -127,6 +148,9 @@ class AgentRunner:
             session=session,
             store=store,
             run_id=run_id,
+            tool_whitelist=tool_whitelist,
+            provider=provider,
+            bus=bus,
         )
 
         # 收尾时只追加基线之后的消息；如果发生压缩，会更新该基线
@@ -168,6 +192,7 @@ class AgentRunner:
             session_notes=notes,
             global_context=load_context_file(self._config.global_context_file),
             project_context=load_context_file(self._config.project_context_file),
+            system_prompt_override=system_prompt_override,
             messages=[dict(m) for m in history],
         )
 
@@ -196,6 +221,10 @@ class AgentRunner:
                     )
                 )
         finally:
+            # 后台子 Agent 的生命周期跟随父 run：父 run 结束（成功 / 失败 / 取消）就取消
+            background = self._task_registry.cancel_all()
+            if background:
+                await asyncio.gather(*background, return_exceptions=True)
             # 总线可能是守护进程里那条全局的：只加不减的话，run 越多、每次 publish 要遍历的越多
             for handler in (*self._extra_handlers, *added):
                 bus.unsubscribe(handler)

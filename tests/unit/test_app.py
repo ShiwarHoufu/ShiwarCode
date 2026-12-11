@@ -60,3 +60,23 @@ async def test_event_published_during_replay_is_not_lost(tmp_path: Path) -> None
     assert result.replayed_count == 2
     # 如果先 drain 再注册订阅，step 3 会落进空窗里收不到
     assert [msg["event"]["step"] for msg in writer.written] == [1, 2, 3]
+
+
+# skill.list 返回内建 skill，并带上项目本地覆盖
+async def test_skill_list_returns_builtin_and_project_skills(tmp_path: Path) -> None:
+    skill_dir = tmp_path / ".shiwar" / "skills"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "local.md").write_text(
+        "---\nname: local\ndescription: local skill\n---\nbody\n", encoding="utf-8"
+    )
+
+    app = CoreApp(core_app_config(7438))
+    result = await app._skill_list_handler(
+        {"type": "skill.list"}, None  # type: ignore[arg-type]
+    )
+
+    by_name = {skill.name: skill for skill in result.skills}
+    assert {"init", "review", "summarize", "orchestrate"} <= set(by_name)
+    assert by_name["local"].source == "project"
+    assert by_name["local"].description == "local skill"
+    assert by_name["review"].source == "builtin"

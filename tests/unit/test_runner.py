@@ -599,3 +599,97 @@ async def test_cancelled_session_run_keeps_thread_consistent(tmp_path: Path) -> 
         await task
 
     assert store.read_messages(session.id) == [{"role": "user", "content": "g"}]
+
+
+# 工具白名单只注册列出的工具，注册顺序保持稳定
+def test_registry_whitelist_filters_tools(tmp_path: Path) -> None:
+    registry = AgentRunner(Settings())._build_registry(
+        TaskManager(tmp_path / "tasks.json"),
+        tool_whitelist=["read_file", "task_list"],
+    )
+    names = [schema["name"] for schema in registry.tool_schemas()]
+    assert names == ["read_file", "task_list"]
+
+
+# 空列表与 None 等价：不限制工具
+def test_empty_whitelist_means_all_tools(tmp_path: Path) -> None:
+    registry = AgentRunner(Settings())._build_registry(
+        TaskManager(tmp_path / "tasks.json"),
+        tool_whitelist=[],
+    )
+    assert len(registry.tool_schemas()) == 8
+
+
+# run 透传 system_prompt_override，记忆层仍然注入
+async def test_system_prompt_override_replaces_base(tmp_path: Path) -> None:
+    provider = _CapturingProvider(_end_turn())
+    runner = AgentRunner(Settings(), provider=provider, runs_dir=tmp_path / "runs")
+
+    await runner.run("g", system_prompt_override="SKILL ROLE")
+
+    system = str(provider.calls[0]["system"])
+    assert system.startswith("SKILL ROLE")
+    assert "You are a helpful AI assistant" not in system
+
+
+# run 透传工具白名单，provider 看到的 schema 只有白名单里的工具
+async def test_tool_whitelist_is_applied_to_run(tmp_path: Path) -> None:
+    provider = _CapturingProvider(_end_turn())
+    runner = AgentRunner(Settings(), provider=provider, runs_dir=tmp_path / "runs")
+
+    await runner.run("g", tool_whitelist=["read_file"])
+
+    names = [schema["name"] for schema in provider.calls[0]["tool_schemas"]]
+    assert names == ["read_file"]
+
+
+# 父 run 调用 spawn_agent(background) 后照常结束；收尾时后台子任务必须被取消
+class _SpawnBackgroundProvider:
+    def __init__(self) -> None:
+        self.parent_calls = 0
+        self.child_started = asyncio.Event()
+
+    async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tool_schemas: list[dict[str, Any]],
+        bus: EventBus,
+        run_id: str,
+        *,
+        step: int = 0,
+        system: str | None = None,
+    ) -> LlmResponse:
+        if run_id != "run-1":
+            self.child_started.set()
+            await asyncio.sleep(60)
+        self.parent_calls += 1
+        if self.parent_calls == 1:
+            params = {"description": "bg", "prompt": "p", "run_in_background": True}
+            return LlmResponse(
+                stop_reason="tool_use",
+                content=[
+                    {"type": "tool_use", "id": "t1", "name": "spawn_agent", "input": params}
+                ],
+                tool_calls=[ToolCallBlock(id="t1", name="spawn_agent", input=params)],
+            )
+        await self.child_started.wait()
+        return LlmResponse(
+            stop_reason="end_turn",
+            text="parent done",
+            content=[{"type": "text", "text": "parent done"}],
+        )
+
+
+async def test_background_subagent_is_cancelled_when_parent_run_ends(
+    tmp_path: Path,
+) -> None:
+    provider = _SpawnBackgroundProvider()
+    runner = AgentRunner(Settings(), provider=provider, runs_dir=tmp_path / "runs")
+
+    await runner.run("g", run_id="run-1")
+
+    entries = runner._task_registry.all()
+    assert len(entries) == 1
+    task, _ = entries[0]
+    assert task.done()
+    assert task.cancelled()

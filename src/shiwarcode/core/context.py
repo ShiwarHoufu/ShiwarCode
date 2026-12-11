@@ -23,19 +23,23 @@ class ExecutionContext:
     session_notes: str = ""  # 会话中沉淀的持久事实
     global_context: str = ""  # 跨项目、跨会话的全局规则
     project_context: str = ""  # 当前项目级规则
+    # skill 或 subagent 角色可覆盖默认 system prompt；记忆层仍会追加
+    system_prompt_override: str | None = None
     messages: list[dict[str, Any]] = field(default_factory=list)
     step: int = 0
     status: RunStatus = "running"
     reason: RunFailureReason | None = None
+    result: str = ""  # end_turn 时的最终文本；子 Agent 用它回传结果
 
     # 初始化时把 goal 作为第一条用户消息写入消息历史
     def __post_init__(self) -> None:
         if not self.messages:
             self.messages.append({"role": "user", "content": self.goal})
 
-    # 返回本次 run 的 system prompt，按 global → project → session 顺序注入记忆
+    # 返回本次 run 的 system prompt；有 override 时替换 base
+    # 记忆层仍按 global → project → session 顺序注入
     def system_prompt(self, base: str) -> str:
-        parts = [base]
+        parts = [self.system_prompt_override or base]
         if self.global_context.strip():
             parts.append("\n\n## Global Context\n" + self.global_context.strip())
         if self.project_context.strip():

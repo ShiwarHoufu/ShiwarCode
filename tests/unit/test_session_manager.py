@@ -14,10 +14,12 @@ from shiwarcode.core.bus.envelope import (
     RpcError,
 )
 from shiwarcode.core.bus.event_bus import EventBus
+from shiwarcode.core.bus.events import SkillInvokedEvent
 from shiwarcode.core.llm.types import LlmResponse, UsageStats
 from shiwarcode.core.session.manager import SessionManager
 from shiwarcode.core.session.model import Session
 from shiwarcode.core.session.store import SessionStore
+from shiwarcode.core.skills.loader import SkillLoader
 
 
 # 收集总线上发布的事件，便于断言顺序
@@ -50,8 +52,17 @@ class _FakeRunner:
         run_id: str | None = None,
         session: Session | None = None,
         store: SessionStore | None = None,
+        system_prompt_override: str | None = None,
+        tool_whitelist: list[str] | None = None,
     ) -> None:
-        self.seen = {"goal": goal, "run_id": run_id, "session": session, "store": store}
+        self.seen = {
+            "goal": goal,
+            "run_id": run_id,
+            "session": session,
+            "store": store,
+            "system_prompt_override": system_prompt_override,
+            "tool_whitelist": tool_whitelist,
+        }
         self.started.set()
         if self.block:
             await self.release.wait()
@@ -104,6 +115,7 @@ def _manager(
     tmp_path: Path,
     runner: _FakeRunner | None = None,
     provider_factory: Any = None,
+    skill_loader: SkillLoader | None = None,
 ) -> tuple[SessionManager, _Collector]:
     bus = EventBus()
     collector = _Collector()
@@ -115,8 +127,21 @@ def _manager(
             lambda: fake,
             bus,
             provider_factory=provider_factory,
+            skill_loader=skill_loader,
         ),
         collector,
+    )
+
+
+# 写一个隔离的 skill 目录；global / builtin 指向不存在的路径，避免读到真实环境
+def _write_skill_loader(tmp_path: Path, name: str, text: str) -> SkillLoader:
+    skill_dir = tmp_path / "skills"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / f"{name}.md").write_text(text, encoding="utf-8")
+    return SkillLoader(
+        project_dir=skill_dir,
+        global_dir=tmp_path / "no-global",
+        builtin_dir=tmp_path / "no-builtin",
     )
 
 
@@ -420,3 +445,87 @@ async def test_compact_write_failure_keeps_thread(
 
     assert _rpc_code(exc_info) == COMPACTION_FAILED
     assert manager._store.read_messages(session.id) == before
+
+
+# 命中 skill：原始 /name args 进 thread，展开后的指令进 system prompt，工具白名单透传
+async def test_skill_invocation_expands_prompt_and_whitelist(tmp_path: Path) -> None:
+    loader = _write_skill_loader(
+        tmp_path,
+        "review",
+        "---\nname: review\nallowed_tools:\n  - read_file\n  - bash\n---\n"
+        "Review this path: $ARGUMENTS\n",
+    )
+    runner = _FakeRunner()
+    manager, collector = _manager(tmp_path, runner, skill_loader=loader)
+    session = await manager.create("chat")
+
+    run_id = await manager.send_message(session.id, "/review src/")
+
+    assert runner.seen["goal"] == "/review src/"
+    assert runner.seen["system_prompt_override"] == "Review this path: src/"
+    assert runner.seen["tool_whitelist"] == ["read_file", "bash"]
+    assert manager._store.read_messages(session.id)[0] == {
+        "role": "user",
+        "content": "/review src/",
+    }
+
+    events = [e for e in collector.events if isinstance(e, SkillInvokedEvent)]
+    assert len(events) == 1
+    assert events[0].session_id == session.id
+    assert events[0].run_id == run_id
+    assert events[0].skill_name == "review"
+    assert events[0].arguments == "src/"
+
+
+# 参数可以包含空格，整体替换进 $ARGUMENTS
+async def test_skill_arguments_can_contain_spaces(tmp_path: Path) -> None:
+    loader = _write_skill_loader(tmp_path, "review", "检查：$ARGUMENTS")
+    runner = _FakeRunner()
+    manager, _ = _manager(tmp_path, runner, skill_loader=loader)
+    session = await manager.create("chat")
+
+    await manager.send_message(session.id, "/review src/a.py tests/")
+
+    assert runner.seen["system_prompt_override"] == "检查：src/a.py tests/"
+
+
+# 没有 allowed_tools 的 skill 不限制工具
+async def test_skill_without_tools_means_no_whitelist(tmp_path: Path) -> None:
+    loader = _write_skill_loader(tmp_path, "plain", "处理：$ARGUMENTS")
+    runner = _FakeRunner()
+    manager, _ = _manager(tmp_path, runner, skill_loader=loader)
+    session = await manager.create("chat")
+
+    await manager.send_message(session.id, "/plain x")
+
+    assert runner.seen["system_prompt_override"] == "处理：x"
+    assert runner.seen["tool_whitelist"] is None
+
+
+# 未知 skill 按普通消息处理，不发 skill.invoked
+async def test_unknown_skill_is_treated_as_normal_message(tmp_path: Path) -> None:
+    loader = _write_skill_loader(tmp_path, "review", "body")
+    runner = _FakeRunner()
+    manager, collector = _manager(tmp_path, runner, skill_loader=loader)
+    session = await manager.create("chat")
+
+    await manager.send_message(session.id, "/nope x")
+
+    assert runner.seen["goal"] == "/nope x"
+    assert runner.seen["system_prompt_override"] is None
+    assert runner.seen["tool_whitelist"] is None
+    assert not any(isinstance(e, SkillInvokedEvent) for e in collector.events)
+
+
+# 非法 skill 名（例如路径穿越）只按普通消息处理，不抛异常
+async def test_invalid_skill_name_is_treated_as_normal_message(tmp_path: Path) -> None:
+    runner = _FakeRunner()
+    manager, collector = _manager(
+        tmp_path, runner, skill_loader=_write_skill_loader(tmp_path, "x", "body")
+    )
+    session = await manager.create("chat")
+
+    await manager.send_message(session.id, "/../etc/passwd")
+
+    assert runner.seen["system_prompt_override"] is None
+    assert not any(isinstance(e, SkillInvokedEvent) for e in collector.events)

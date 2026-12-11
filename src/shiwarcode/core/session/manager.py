@@ -19,12 +19,14 @@ from shiwarcode.core.bus.events import (
     SessionMessageReceivedEvent,
     SessionResumedEvent,
     SessionWaitingForInputEvent,
+    SkillInvokedEvent,
 )
 from shiwarcode.core.compact.compactor import SUMMARY_ACK, Compactor
 from shiwarcode.core.llm.base import LLMProvider
 from shiwarcode.core.runs import new_run_id
 from shiwarcode.core.session.model import Session, SessionMode, new_session_id
 from shiwarcode.core.session.store import SessionStore
+from shiwarcode.core.skills.loader import SkillError, SkillLoader
 
 if TYPE_CHECKING:
     from shiwarcode.core.bus.commands import SessionCompactResult
@@ -40,6 +42,8 @@ class Runner(Protocol):
         run_id: str | None = None,
         session: Session | None = None,
         store: SessionStore | None = None,
+        system_prompt_override: str | None = None,
+        tool_whitelist: list[str] | None = None,
     ) -> Any: ...
 
 
@@ -56,11 +60,13 @@ class SessionManager:
         runner_factory: Callable[[], Runner],
         bus: EventBus,
         provider_factory: Callable[[], LLMProvider] | None = None,
+        skill_loader: SkillLoader | None = None,
     ) -> None:
         self._store = store
         self._runner_factory = runner_factory
         self._bus = bus
         self._provider_factory = provider_factory
+        self._skill_loader = skill_loader or SkillLoader()
         self._sessions: dict[str, Session] = {}
         self._locks: dict[str, asyncio.Lock] = {}
 
@@ -100,6 +106,26 @@ class SessionManager:
                 await self._bus.publish(SessionResumedEvent(session_id=sid))
 
             session.status = "active"
+            run_id = run_id or new_run_id()
+
+            # 斜杠命令命中 skill 时，展开成 system prompt override + 工具白名单；
+            # 原始 `/name args` 仍然写进 thread，便于人读和审计
+            system_prompt_override: str | None = None
+            tool_whitelist: list[str] | None = None
+            skill_name: str | None = None
+            arguments = ""
+            if content.startswith("/"):
+                name, _, rest = content[1:].partition(" ")
+                arguments = rest.strip()
+                try:
+                    skill = self._skill_loader.resolve(name)
+                except SkillError:
+                    skill = None
+                if skill is not None:
+                    skill_name = skill.name
+                    system_prompt_override = skill.render(arguments)
+                    tool_whitelist = list(skill.allowed_tools) or None
+
             self._store.append_message(sid, "user", content)
             await self._bus.publish(
                 SessionMessageReceivedEvent(session_id=sid, content=content)
@@ -108,10 +134,19 @@ class SessionManager:
             if not session.title:
                 session.title = content[:40]
 
-            run_id = run_id or new_run_id()
             session.run_ids.append(run_id)
             session.updated_at = _now()
             self._store.write_meta(session)
+
+            if skill_name is not None:
+                await self._bus.publish(
+                    SkillInvokedEvent(
+                        session_id=sid,
+                        run_id=run_id,
+                        skill_name=skill_name,
+                        arguments=arguments,
+                    )
+                )
 
             try:
                 await self._runner_factory().run(
@@ -119,6 +154,8 @@ class SessionManager:
                     run_id=run_id,
                     session=session,
                     store=self._store,
+                    system_prompt_override=system_prompt_override,
+                    tool_whitelist=tool_whitelist,
                 )
             finally:
                 # run 失败或取消也要给客户端一个结尾事件，否则 TUI 会一直停在 busy

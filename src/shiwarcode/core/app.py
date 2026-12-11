@@ -31,6 +31,9 @@ from shiwarcode.core.bus.commands import (
     SessionGetHistoryResult,
     SessionSendMessageCommand,
     SessionSendMessageResult,
+    SkillInfo,
+    SkillListCommand,
+    SkillListResult,
 )
 from shiwarcode.core.bus.envelope import (
     CONFIG_ERROR,
@@ -48,6 +51,7 @@ from shiwarcode.core.permissions.manager import PermissionManager
 from shiwarcode.core.runner import AgentRunner, build_provider
 from shiwarcode.core.runs import events_file, new_run_id
 from shiwarcode.core.session import SESSIONS_DIR, SessionManager, SessionStore
+from shiwarcode.core.skills.loader import SkillLoader
 from shiwarcode.core.trace.provider import TracingProvider
 from shiwarcode.core.trace.record import TraceRecord
 from shiwarcode.core.trace.writer import TraceWriter
@@ -77,6 +81,8 @@ class CoreApp:
         self._sessions: SessionManager | None = None
         # 权限管理器同样在 run() 里创建：它依赖 config 里的超时和策略文件路径
         self._permissions: PermissionManager | None = None
+        # skill 列表只依赖 cwd 与 ~，构造时无需启动服务器即可读取
+        self._skills = SkillLoader()
         # 全局单 run：事件还没有 run 级 scope，并发 run 会在客户端交错
         self._run_active = False
         self._running_tasks: set[asyncio.Task[Any]] = set()
@@ -245,6 +251,22 @@ class CoreApp:
         cmd = SessionCompactCommand.model_validate(params)
         return await self._require_sessions().compact(cmd.session_id, cmd.focus)
 
+    # 返回 core 当前能看到的 skill 列表（项目 > 用户 > 内建，同名已去重）
+    async def _skill_list_handler(
+        self, params: dict[str, Any], writer: asyncio.StreamWriter
+    ) -> SkillListResult:
+        SkillListCommand.model_validate(params)
+        skills = [
+            SkillInfo(
+                name=skill.name,
+                description=skill.description,
+                allowed_tools=list(skill.allowed_tools),
+                source=skill.source,
+            )
+            for skill in self._skills.list_all()
+        ]
+        return SkillListResult(skills=skills)
+
     # 关闭会话；先把该会话挂起的审批拒掉，避免 run 卡到超时
     async def _session_close_handler(
         self, params: dict[str, Any], writer: asyncio.StreamWriter
@@ -371,6 +393,7 @@ class CoreApp:
         server.register("session.get_history", self._session_history_handler)
         server.register("session.close", self._session_close_handler)
         server.register("session.compact", self._session_compact_handler)
+        server.register("skill.list", self._skill_list_handler)
         server.register("permission.respond", self._permission_respond_handler)
 
         addr = await server.start()

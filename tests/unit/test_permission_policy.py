@@ -23,6 +23,8 @@ from shiwarcode.core.permissions.policy import (
         ("task_update", PermissionDecision.ALLOW),
         ("task_list", PermissionDecision.ALLOW),
         ("task_get", PermissionDecision.ALLOW),
+        ("spawn_agent", PermissionDecision.ASK),
+        ("agent_result", PermissionDecision.ALLOW),
     ],
 )
 def test_default_policy(tool_name: str, decision: PermissionDecision) -> None:

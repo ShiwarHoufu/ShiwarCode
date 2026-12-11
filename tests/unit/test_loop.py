@@ -161,6 +161,7 @@ async def test_end_turn_marks_success() -> None:
     await loop.run(ctx)
     assert ctx.status == "success"
     assert ctx.step == 1
+    assert ctx.result == "done"
 
 
 async def test_tool_use_then_end_turn_marks_success() -> None:
@@ -170,6 +171,7 @@ async def test_tool_use_then_end_turn_marks_success() -> None:
     await loop.run(ctx)
     assert ctx.status == "success"
     assert ctx.step == 2
+    assert ctx.result == "summary"
     assert ctx.messages == [
         {"role": "user", "content": "test goal"},
         {"role": "assistant", "content": []},

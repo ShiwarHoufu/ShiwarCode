@@ -74,6 +74,22 @@ def test_blank_memory_layers_are_ignored() -> None:
     assert ctx.system_prompt("BASE") == "BASE"
 
 
+# skill / 角色 override 替换基础提示，记忆层仍然追加
+def test_system_prompt_override_replaces_base() -> None:
+    ctx = _ctx(system_prompt_override="ROLE PROMPT")
+    assert ctx.system_prompt("BASE") == "ROLE PROMPT"
+
+    with_memory = _ctx(system_prompt_override="ROLE PROMPT", project_context="rule")
+    prompt = with_memory.system_prompt("BASE")
+    assert prompt.startswith("ROLE PROMPT\n\n## Project Context\nrule")
+    assert "BASE" not in prompt
+
+
+# 空 override 视为没有配置，回退到 base
+def test_empty_system_prompt_override_falls_back_to_base() -> None:
+    assert _ctx(system_prompt_override="").system_prompt("BASE") == "BASE"
+
+
 def test_initial_state() -> None:
     ctx = _ctx()
     assert ctx.step == 0

@@ -28,6 +28,10 @@ DEFAULT_POLICIES: dict[str, ToolPolicy] = {
     "task_update": ToolPolicy(default=PermissionDecision.ALLOW),
     "task_list": ToolPolicy(default=PermissionDecision.ALLOW),
     "task_get": ToolPolicy(default=PermissionDecision.ALLOW),
+    # 派生子 Agent 给用户一次决定权；子 Agent 内部的工具仍各自审批
+    "spawn_agent": ToolPolicy(default=PermissionDecision.ASK),
+    # 只读查询，不会产生新的执行
+    "agent_result": ToolPolicy(default=PermissionDecision.ALLOW),
 }
 
 # 未登记的工具一律走审批，新工具默认落在安全侧
@@ -65,6 +69,8 @@ _PREVIEW_KEY: dict[str, str] = {
     "task_create": "subject",
     "task_update": "task_id",
     "task_get": "task_id",
+    "spawn_agent": "description",
+    "agent_result": "run_id",
 }
 _PREVIEW_MAX = 60
 
