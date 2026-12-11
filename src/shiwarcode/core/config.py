@@ -26,6 +26,13 @@ class McpServerConfig(BaseModel):
     host: str = "localhost"  # tcp 专用
     port: int = Field(default=3000, ge=1, le=65535)
 
+    # stdio 必须有可执行命令；把校验放在模型上，直接构造 config 也能拦住
+    @model_validator(mode="after")
+    def _check_transport(self) -> Self:
+        if self.transport == "stdio" and not self.command.strip():
+            raise ValueError("stdio transport requires 'command'")
+        return self
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -72,7 +79,7 @@ class Settings(BaseSettings):
     # TOML 里用 [[mcp_servers]] 数组表；环境变量 SHIWAR_MCP_SERVERS 传 JSON 数组
     mcp_servers: list[McpServerConfig] = Field(default_factory=list)
 
-    # 跨字段校验：MCP server 名唯一；stdio 必须有 command
+    # 跨字段校验：MCP server 名唯一
     @model_validator(mode="after")
     def _validate_mcp_servers(self) -> Self:
         seen: set[str] = set()
@@ -80,10 +87,6 @@ class Settings(BaseSettings):
             if server.name in seen:
                 raise ValueError(f"mcp_servers[{i}].name duplicated: {server.name}")
             seen.add(server.name)
-            if server.transport == "stdio" and not server.command.strip():
-                raise ValueError(
-                    f"mcp_servers[{i}] ({server.name}): stdio transport requires 'command'"
-                )
         return self
 
     # 声明配置来源优先级：构造参数 > 环境变量 > .env > TOML > 字段默认值

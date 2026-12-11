@@ -11,6 +11,7 @@ from shiwarcode.core.context import ExecutionContext
 from shiwarcode.core.llm.base import LLMProvider
 from shiwarcode.core.llm.provider import DeepSeekProvider
 from shiwarcode.core.loop import AgentLoop
+from shiwarcode.core.mcp.server import McpServerManager
 from shiwarcode.core.memory.loader import load_context_file
 from shiwarcode.core.permissions.manager import PermissionManager
 from shiwarcode.core.runs import RUNS_DIR, ensure_run_dir, events_file, new_run_id
@@ -47,6 +48,7 @@ class AgentRunner:
         runs_dir: Path | None = None,
         trace: TraceWriter | None = None,
         permission_manager: PermissionManager | None = None,
+        mcp_manager: McpServerManager | None = None,
     ) -> None:
         self._config = config
         self._bus = bus
@@ -55,6 +57,7 @@ class AgentRunner:
         self._runs_dir = runs_dir or RUNS_DIR
         self._trace = trace
         self._permission_manager = permission_manager
+        self._mcp_manager = mcp_manager
         # 跨本轮所有子 Agent 共享的后台任务注册表；runner 每个 run 新建一次
         self._task_registry = BackgroundTaskRegistry()
         # 注入 provider 时（测试）不按角色 model 新建；生产环境才让 model 字段生效
@@ -89,6 +92,9 @@ class AgentRunner:
                 provider=provider,
                 bus=bus,
                 permission_manager=self._permission_manager,
+                mcp_tools=(
+                    self._mcp_manager.get_tools() if self._mcp_manager is not None else ()
+                ),
                 task_registry=self._task_registry,
                 runs_dir=self._runs_dir,
                 max_steps=self._config.max_steps,

@@ -47,6 +47,7 @@ from shiwarcode.core.bus.events import RunFinishedEvent
 from shiwarcode.core.config import Settings, get_config
 from shiwarcode.core.llm.base import LLMProvider
 from shiwarcode.core.logging_setup import setup_logging
+from shiwarcode.core.mcp.server import McpServerManager
 from shiwarcode.core.permissions.manager import PermissionManager
 from shiwarcode.core.runner import AgentRunner, build_provider
 from shiwarcode.core.runs import events_file, new_run_id
@@ -83,6 +84,8 @@ class CoreApp:
         self._permissions: PermissionManager | None = None
         # skill 列表只依赖 cwd 与 ~，构造时无需启动服务器即可读取
         self._skills = SkillLoader()
+        # MCP 连接在 run() 里建立，停机时统一关闭
+        self._mcp_manager: McpServerManager | None = None
         # 全局单 run：事件还没有 run 级 scope，并发 run 会在客户端交错
         self._run_active = False
         self._running_tasks: set[asyncio.Task[Any]] = set()
@@ -360,6 +363,12 @@ class CoreApp:
             config.permission_policy_file,
         )
 
+        # MCP：启动时连接所有配置的 server；工具发现后由 runner 注入每次 run 的 registry
+        self._mcp_manager = McpServerManager()
+        if config.mcp_servers:
+            logger.info("mcp: starting %d server(s)", len(config.mcp_servers))
+            await self._mcp_manager.start_all(config.mcp_servers)
+
         # 会话管理器：每次 run 现造一个 AgentRunner，共享同一条总线、trace 和权限管理器
         self._sessions = SessionManager(
             SessionStore(
@@ -373,6 +382,7 @@ class CoreApp:
                 provider=self._provider,
                 trace=self._trace,
                 permission_manager=self._permissions,
+                mcp_manager=self._mcp_manager,
             ),
             bus=self._bus,
             provider_factory=self._compact_provider,
@@ -415,6 +425,8 @@ class CoreApp:
         finally:
             logger.info("shutting down")
             await self._cancel_running()
+            if self._mcp_manager is not None:
+                await self._mcp_manager.stop_all()
             await server.stop()
             if self._trace is not None:
                 await self._trace.stop()  # 最后停：前面的收尾事件也记进去

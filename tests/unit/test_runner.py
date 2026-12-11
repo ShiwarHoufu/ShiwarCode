@@ -10,6 +10,8 @@ from shiwarcode.core.bus.event_bus import EventBus
 from shiwarcode.core.bus.events import RunStartedEvent
 from shiwarcode.core.config import Settings
 from shiwarcode.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
+from shiwarcode.core.mcp.client import McpToolDef
+from shiwarcode.core.mcp.tool import McpTool
 from shiwarcode.core.runner import AgentRunner
 from shiwarcode.core.session.model import Session, SessionMode
 from shiwarcode.core.session.store import SessionStore
@@ -693,3 +695,35 @@ async def test_background_subagent_is_cancelled_when_parent_run_ends(
     task, _ = entries[0]
     assert task.done()
     assert task.cancelled()
+
+
+class _NoopMcpClient:
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+        return "ok"
+
+
+class _FakeMcpManager:
+    def __init__(self, tools: list[McpTool]) -> None:
+        self._tools = tools
+
+    def get_tools(self) -> list[McpTool]:
+        return list(self._tools)
+
+
+# runner 把 MCP manager 发现的工具追加到每次 run 的 registry
+async def test_mcp_tools_are_injected_into_run(tmp_path: Path) -> None:
+    mcp_tool = McpTool(
+        _NoopMcpClient(), "fake", McpToolDef(name="echo", description="", input_schema={})
+    )
+    provider = _CapturingProvider(_end_turn())
+    runner = AgentRunner(
+        Settings(),
+        provider=provider,
+        runs_dir=tmp_path / "runs",
+        mcp_manager=_FakeMcpManager([mcp_tool]),  # type: ignore[arg-type]
+    )
+
+    await runner.run("g")
+
+    names = [schema["name"] for schema in provider.calls[0]["tool_schemas"]]
+    assert names[-1] == "fake__echo"
