@@ -38,6 +38,8 @@ def test_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.trace_include_llm_payload is True
     assert s.permission_timeout_s == 60.0
     assert s.permission_policy_file == "~/.shiwar/policy.toml"
+    assert s.compact_tool_result_limit == 8_000
+    assert s.compact_tool_result_keep == 4_000
 
 
 def test_toml_overrides_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -233,6 +235,42 @@ def test_invalid_permission_timeout_raises(
     monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:
     monkeypatch.setenv("SHIWAR_PERMISSION_TIMEOUT_S", value)
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_compact_tool_budget_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_COMPACT_TOOL_RESULT_LIMIT", "2000")
+    monkeypatch.setenv("SHIWAR_COMPACT_TOOL_RESULT_KEEP", "500")
+    s = Settings()
+    assert s.compact_tool_result_limit == 2_000
+    assert s.compact_tool_result_keep == 500
+
+
+def test_compact_tool_budget_from_toml(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    toml = "compact_tool_result_limit = 2000\ncompact_tool_result_keep = 500\n"
+    use_toml(monkeypatch, tmp_path / "config.toml", toml)
+    s = Settings()
+    assert s.compact_tool_result_limit == 2_000
+    assert s.compact_tool_result_keep == 500
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("SHIWAR_COMPACT_TOOL_RESULT_LIMIT", "0"),
+        ("SHIWAR_COMPACT_TOOL_RESULT_LIMIT", "-1"),
+        ("SHIWAR_COMPACT_TOOL_RESULT_LIMIT", "abc"),
+        ("SHIWAR_COMPACT_TOOL_RESULT_KEEP", "0"),
+        ("SHIWAR_COMPACT_TOOL_RESULT_KEEP", "abc"),
+    ],
+)
+def test_invalid_compact_tool_budget_raises(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    monkeypatch.setenv(name, value)
     with pytest.raises(ValidationError):
         Settings()
 

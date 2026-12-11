@@ -318,7 +318,11 @@ class CoreApp:
 
         # 会话管理器：每次 run 现造一个 AgentRunner，共享同一条总线、trace 和权限管理器
         self._sessions = SessionManager(
-            SessionStore(SESSIONS_DIR),
+            SessionStore(
+                SESSIONS_DIR,
+                tool_result_limit=config.compact_tool_result_limit,
+                tool_result_keep=config.compact_tool_result_keep,
+            ),
             runner_factory=lambda: AgentRunner(
                 config,
                 bus=self._bus,

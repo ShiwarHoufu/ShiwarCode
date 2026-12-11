@@ -44,6 +44,10 @@ class Settings(BaseSettings):
     permission_timeout_s: float = Field(default=60.0, ge=0)  # 0 = 不超时
     permission_policy_file: str = "~/.shiwar/policy.toml"
 
+    # ---- 上下文预算（L1 工具结果截断）----
+    compact_tool_result_limit: int = Field(default=8_000, ge=1)  # 超过则截断
+    compact_tool_result_keep: int = Field(default=4_000, ge=1)  # 截断后保留的前缀
+
     # 声明配置来源优先级：构造参数 > 环境变量 > .env > TOML > 字段默认值
     @classmethod
     def settings_customise_sources(

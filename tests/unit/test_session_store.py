@@ -185,6 +185,68 @@ def test_repair_drops_unknown_tool_result(tmp_path: Path) -> None:
     ]
 
 
+# 读回 thread 时超长 tool_result 被截断，保留前 4000 字符
+def test_read_messages_truncates_long_tool_results(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    long = "x" * 10_000
+    use = {"type": "tool_use", "id": "t1", "name": "bash", "input": {}}
+    store.append_message("sess-1", "assistant", [use], run_id="run-1")
+    store.append_message(
+        "sess-1",
+        "user",
+        [{"type": "tool_result", "tool_use_id": "t1", "content": long}],
+        run_id="run-1",
+    )
+
+    messages = store.read_messages("sess-1")
+    content = messages[1]["content"][0]["content"]
+    assert len(content) < len(long)
+    assert content.startswith("x" * 4_000)
+    assert "6000 chars omitted" in content
+
+
+# 先 repair 再截断：指向未知 tool_use 的结果被删掉，有效结果被截断
+def test_repair_happens_before_truncation(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    long = "y" * 10_000
+    use = {"type": "tool_use", "id": "t1", "name": "bash", "input": {}}
+    store.append_message("sess-1", "assistant", [use], run_id="run-1")
+    store.append_message(
+        "sess-1",
+        "user",
+        [
+            {"type": "tool_result", "tool_use_id": "ghost", "content": long},
+            {"type": "tool_result", "tool_use_id": "t1", "content": long},
+        ],
+        run_id="run-1",
+    )
+
+    messages = store.read_messages("sess-1")
+    blocks = messages[1]["content"]
+    assert len(blocks) == 1
+    assert blocks[0]["tool_use_id"] == "t1"
+    assert "chars omitted" in blocks[0]["content"]
+
+
+# 构造参数可以覆盖截断阈值
+def test_store_uses_configured_truncation_limits(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path, tool_result_limit=100, tool_result_keep=20)
+    long = "z" * 500
+    use = {"type": "tool_use", "id": "t1", "name": "bash", "input": {}}
+    store.append_message("sess-1", "assistant", [use], run_id="run-1")
+    store.append_message(
+        "sess-1",
+        "user",
+        [{"type": "tool_result", "tool_use_id": "t1", "content": long}],
+        run_id="run-1",
+    )
+
+    messages = store.read_messages("sess-1")
+    content = messages[1]["content"][0]["content"]
+    assert content.startswith("z" * 20)
+    assert "480 chars omitted" in content
+
+
 # notes.md 不存在时读为空，追加后能读到内容与 run_id
 def test_notes_read_and_append(tmp_path: Path) -> None:
     store = SessionStore(tmp_path)

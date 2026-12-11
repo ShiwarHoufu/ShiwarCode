@@ -4,6 +4,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from shiwarcode.core.compact.budget import (
+    TOOL_RESULT_KEEP,
+    TOOL_RESULT_LIMIT,
+    truncate_tool_results,
+)
 from shiwarcode.core.session.model import Session
 
 logger = logging.getLogger(__name__)
@@ -19,9 +24,18 @@ def _now() -> str:
 
 class SessionStore:
     # 初始化会话存储根目录；目录不存在时自动创建
-    def __init__(self, root: Path = SESSIONS_DIR) -> None:
+    # 超过 tool_result_limit 的工具结果在读回时只保留前 tool_result_keep 个字符
+    def __init__(
+        self,
+        root: Path = SESSIONS_DIR,
+        *,
+        tool_result_limit: int = TOOL_RESULT_LIMIT,
+        tool_result_keep: int = TOOL_RESULT_KEEP,
+    ) -> None:
         self._root = root.expanduser()
         self._root.mkdir(parents=True, exist_ok=True)
+        self._tool_result_limit = tool_result_limit
+        self._tool_result_keep = tool_result_keep
 
     # 返回指定 session 的目录路径
     def session_dir(self, sid: str) -> Path:
@@ -95,7 +109,13 @@ class SessionStore:
                 continue
             messages.append({"role": role, "content": content})
 
-        return self._repair_tool_blocks(messages)
+        messages = self._repair_tool_blocks(messages)
+        # 先修孤儿块，再截断：被丢弃的 tool_result 不需要再处理
+        return truncate_tool_results(
+            messages,
+            limit=self._tool_result_limit,
+            keep=self._tool_result_keep,
+        )
 
     # 清掉未配对的 tool_use 和指向未知 tool_use 的 tool_result；不截断后续消息
     def _repair_tool_blocks(
