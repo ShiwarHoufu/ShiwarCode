@@ -30,6 +30,7 @@ from shiwarcode.core.bus.events import (
     ToolCallFinishedEvent,
     ToolCallStartedEvent,
 )
+from shiwarcode.core.config import TuiDisplayConfig
 from shiwarcode.core.transport.socket_client import IpcError, SocketClient
 from shiwarcode.tui.widgets import (
     ChatTextArea,
@@ -70,19 +71,32 @@ class ShiwarTuiApp(App[None]):
     #log-view { height: 1fr; }
     #banner { height: auto; padding: 1 2 0 2; }
     Static.log-line { padding: 0 2; }
+    /* 用户输入整行用不同底色标出，和 agent 输出区分 */
+    Static.user-line {
+        width: 1fr;
+        background: $surface-lighten-1;
+    }
     """
 
     _BANNER = (
-        "[bold cyan]ShiwarCode[/bold cyan]  [dim]local coding agent[/dim]\n"
-        "[dim]输入消息开始对话  ·  键入 / 触发 skill  ·  Ctrl+Q 退出[/dim]"
+        "[bold cyan]ShiwarCode[/bold cyan]\n"
+        "[dim]输入消息开始对话  ·  Ctrl+Q 退出[/dim]"
     )
 
-    # 初始化连接参数、当前的 LLM 流式块和还没结束的工具调用块
-    def __init__(self, host: str, port: int, replay_run_id: str | None = None) -> None:
+    # 初始化连接参数、显示开关、当前的 LLM 流式块和还没结束的工具调用块
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        replay_run_id: str | None = None,
+        display: TuiDisplayConfig | None = None,
+    ) -> None:
         super().__init__()
         self._host = host
         self._port = port
         self._replay_run_id = replay_run_id
+        # 默认全开：不传 display 时保持原有信息量
+        self._display_config = display or TuiDisplayConfig()
         # TUI 启动目录即本次会话的 workspace；项目 skill / agents 都跟随它
         self._workspace_root = str(Path.cwd().resolve())
         self._client: SocketClient | None = None
@@ -184,6 +198,16 @@ class ShiwarTuiApp(App[None]):
         except NoMatches:
             return None
 
+    # 连接正常时的状态行：host / session / 状态各自受显示开关控制
+    def _connected_line(self, state: str, style: str) -> Text:
+        line = Text.assemble(("● connected", "green"))
+        if self._display_config.show_host:
+            line.append(f"  {self._host}:{self._port}")
+        if self._display_config.show_session_id and self._session_id:
+            line.append(f"  {self._session_id}")
+        line.append(f"  {state}", style=style)
+        return line
+
     # 刷新状态栏：连接状态 + 当前 session + run 状态 + 上下文占用率
     def _update_header(self, state: str) -> None:
         self._header_state = state
@@ -191,26 +215,18 @@ class ShiwarTuiApp(App[None]):
             status = self.query_one("#status", Label)
         except NoMatches:
             return
-        session = f"  {self._session_id}" if self._session_id else ""
         if state == "not_connected":
             line = Text("● not connected — retrying in 2s", style="red")
         elif state == "disconnected":
             line = Text("● disconnected — retrying in 2s", style="red")
         elif state == "connecting":
-            line = Text.assemble(
-                ("● connected", "green"),
-                f"  {self._host}:{self._port}  connecting",
-            )
+            line = self._connected_line("connecting", "green")
         elif state.startswith("error"):
             line = Text(f"● {state}", style="red")
         else:
             color = "green" if state == "ready" else "yellow"
-            line = Text.assemble(
-                ("● connected", "green"),
-                f"  {self._host}:{self._port}{session}  ",
-                (state, color),
-            )
-        if self._last_context_pct > 0:
+            line = self._connected_line(state, color)
+        if self._display_config.show_usage and self._last_context_pct > 0:
             line.append("  ")
             line.append_text(self._render_ctx(self._last_context_pct))
         status.update(line)
@@ -259,7 +275,10 @@ class ShiwarTuiApp(App[None]):
             event.text_area.disabled = True
             event.text_area.border_title = "compacting..."
             await self._append(
-                Static(Text.assemble(("> ", "bold"), "/compact"), classes="log-line")
+                Static(
+                    Text.assemble(("> ", "bold"), "/compact"),
+                    classes="log-line user-line",
+                )
             )
             self._update_header("compacting")
             self.run_worker(self._do_compact(), name="compact", exclusive=False)
@@ -277,7 +296,7 @@ class ShiwarTuiApp(App[None]):
         prompt.disabled = True
         prompt.border_title = "agent is working..."
         await self._append(
-            Static(Text.assemble(("> ", "bold"), content), classes="log-line")
+            Static(Text.assemble(("> ", "bold"), content), classes="log-line user-line")
         )
         self._update_header("running")
         # 发送放进 worker：长 RPC 不能阻塞 Textual 的消息泵，否则审批控件的按键收不到
@@ -581,12 +600,12 @@ class ShiwarTuiApp(App[None]):
         # 子 Agent 开始：记录 run_id，后续工具块缩进显示
         if isinstance(event, SubagentStartedEvent):
             self._subagent_run_ids[event.run_id] = event.description
-            short_id = event.run_id[:8]
             started_line = Text.assemble(
                 ("┌─ ", "dim"),
                 (event.description, "cyan"),
-                (f"  {short_id}", "dim"),
             )
+            if self._display_config.show_run_id:
+                started_line.append(f"  {event.run_id[:8]}", style="dim")
             await self._append(Static(started_line, classes="log-line"))
             return
 
@@ -608,9 +627,15 @@ class ShiwarTuiApp(App[None]):
         # 每一行都用 Text 拼：Text 不会被当成 Rich 标记解析，token 里出现 [bold] 也不会出问题
         line: Text | None = None
         if isinstance(event, RunStartedEvent):
-            line = Text.assemble(("▶ run  ", "bold blue"), event.run_id, "  ", event.goal)
+            # goal 就是用户刚提交的内容，日志里已经用 "> ..." 打印过，这里不再重复
+            line = Text.assemble(("▶ run", "bold blue"))
+            if self._display_config.show_run_id:
+                line.append(f"  {event.run_id}")
         elif isinstance(event, StepStartedEvent):
-            line = Text.assemble(("  step ", "bold"), str(event.step), ("  planning...", "dim"))
+            if self._display_config.show_steps:
+                line = Text.assemble(
+                    ("  step ", "bold"), str(event.step), ("  planning...", "dim")
+                )
         elif isinstance(event, ToolCallStartedEvent):
             # 工具调用是一块可展开的 widget：先挂上，等 finished / failed 再回填结果
             new_block = ToolCallBlock(event.tool_name, event.params)
@@ -628,10 +653,13 @@ class ShiwarTuiApp(App[None]):
             if tool_block is not None:
                 tool_block.set_result(event.error_message, event.elapsed_ms, is_error=True)
         elif isinstance(event, StepFinishedEvent):
-            line = Text.assemble(("  step ", "bold"), str(event.step), ("  done", "dim"))
+            if self._display_config.show_steps:
+                line = Text.assemble(("  step ", "bold"), str(event.step), ("  done", "dim"))
         elif isinstance(event, RunFinishedEvent):
             color = "green" if event.status == "success" else "red"
-            line = Text.assemble(("■ run  ", color), event.status, f"  {event.steps} steps")
+            line = Text.assemble(("■ ", color), event.status)
+            if self._display_config.show_steps:
+                line.append(f"  {event.steps} steps")
         elif isinstance(event, ContextCompactedEvent):
             self._last_context_pct = 0.0
             self._update_header(self._header_state)
@@ -644,12 +672,16 @@ class ShiwarTuiApp(App[None]):
                 )
         elif isinstance(event, LlmUsageEvent):
             self._last_context_pct = event.context_pct
-            self._update_header(self._header_state)
-            line = Text.assemble(
-                ("  usage  ", "dim"),
-                f"in={event.input_tokens} out={event.output_tokens} "
-                f"cache_read={event.cache_read_input_tokens}",
-            )
+            if self._display_config.show_usage:
+                self._update_header(self._header_state)
+                line = Text.assemble(
+                    ("  usage  ", "dim"),
+                    (
+                        f"in={event.input_tokens} out={event.output_tokens} "
+                        f"cache_read={event.cache_read_input_tokens}",
+                        "dim",
+                    ),
+                )
 
         if line is not None:  # 不认识的事件（core.started、llm.model_selected 等）不显示
             await self._append(Static(line, classes="log-line"))

@@ -15,7 +15,12 @@ def main() -> None:
     args = parser.parse_args()
 
     config = get_config()
-    app = ShiwarTuiApp(config.host, config.port, replay_run_id=args.replay)
+    app = ShiwarTuiApp(
+        config.host,
+        config.port,
+        replay_run_id=args.replay,
+        display=config.tui_display(),
+    )
     app.run()
 
 

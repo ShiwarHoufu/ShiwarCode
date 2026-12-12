@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from shiwarcode.core.config import Settings, get_config
+from shiwarcode.core.config import Settings, TuiDisplayConfig, get_config
 
 pytestmark = pytest.mark.usefixtures("isolated_env")
 
@@ -49,6 +49,11 @@ def test_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.runs_dir == "~/.shiwar/runs"
     assert s.sessions_dir == "~/.shiwar/sessions"
     assert s.allow_remote_workspace is False
+    assert s.tui_show_host is True
+    assert s.tui_show_session_id is True
+    assert s.tui_show_usage is True
+    assert s.tui_show_run_id is True
+    assert s.tui_show_steps is True
 
 
 def test_toml_overrides_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -535,6 +540,52 @@ def test_mcp_server_invalid_port_raises(monkeypatch: pytest.MonkeyPatch) -> None
         "SHIWAR_MCP_SERVERS",
         '[{"name": "x", "transport": "tcp", "port": 70000}]',
     )
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_tui_display_defaults_to_everything_visible() -> None:
+    assert Settings().tui_display() == TuiDisplayConfig()
+
+
+def test_tui_display_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_TUI_SHOW_HOST", "false")
+    monkeypatch.setenv("SHIWAR_TUI_SHOW_SESSION_ID", "false")
+    monkeypatch.setenv("SHIWAR_TUI_SHOW_USAGE", "false")
+    monkeypatch.setenv("SHIWAR_TUI_SHOW_RUN_ID", "false")
+    monkeypatch.setenv("SHIWAR_TUI_SHOW_STEPS", "false")
+    assert Settings().tui_display() == TuiDisplayConfig(
+        show_host=False,
+        show_session_id=False,
+        show_usage=False,
+        show_run_id=False,
+        show_steps=False,
+    )
+
+
+def test_tui_display_from_toml(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    toml = """
+tui_show_host = false
+tui_show_session_id = false
+tui_show_usage = false
+tui_show_run_id = false
+tui_show_steps = false
+"""
+    use_toml(monkeypatch, tmp_path / "config.toml", toml)
+    assert Settings().tui_display() == TuiDisplayConfig(
+        show_host=False,
+        show_session_id=False,
+        show_usage=False,
+        show_run_id=False,
+        show_steps=False,
+    )
+
+
+@pytest.mark.parametrize("value", ["maybe", "not-bool", ""])
+def test_invalid_tui_display_flag_raises(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("SHIWAR_TUI_SHOW_USAGE", value)
     with pytest.raises(ValidationError):
         Settings()
 

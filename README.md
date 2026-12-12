@@ -109,6 +109,16 @@ uv run shiwar-tui --replay RUN_ID    # 连接时回放某次 run 的历史事件
 | 鼠标点击工具块 | 展开 / 折叠完整的参数与输出 |
 | 审批时| 允许一次 / 总是允许 / 拒绝 / 总是拒绝（`↑/↓` + `Enter` 也可以） |
 
+可以在 `~/.shiwar/config.toml` 里关掉调试信息（默认全部显示）：
+
+```toml
+tui_show_host = false
+tui_show_session_id = false
+tui_show_usage = false
+tui_show_run_id = false
+tui_show_steps = false
+```
+
 ---
 
 ## 配置
@@ -137,6 +147,13 @@ llm_thinking_budget = 1024
 runs_dir = "~/.shiwar/runs"
 sessions_dir = "~/.shiwar/sessions"
 allow_remote_workspace = false
+
+# TUI 显示开关（默认全部显示；关掉后界面更干净）
+tui_show_host = true          # 顶部状态栏的 host:port
+tui_show_session_id = true    # 顶部状态栏的 session id
+tui_show_usage = true         # usage 行 + 状态栏的 ctx 占用率
+tui_show_run_id = true        # run / 子 Agent 的 id
+tui_show_steps = true         # step 行 + run 结束时的步数
 ```
 
 ---

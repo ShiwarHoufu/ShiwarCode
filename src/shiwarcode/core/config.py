@@ -35,6 +35,17 @@ class McpServerConfig(BaseModel):
         return self
 
 
+# TUI 显示开关；默认全部开启，保证原有行为不变
+class TuiDisplayConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    show_host: bool = True  # 顶部状态栏里的 host:port
+    show_session_id: bool = True  # 顶部状态栏里的 session id
+    show_usage: bool = True  # usage 行 + 状态栏的 ctx 占用率
+    show_run_id: bool = True  # run / subagent 的 id
+    show_steps: bool = True  # step 行以及 run 结束时的步数
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="SHIWAR_",
@@ -89,6 +100,14 @@ class Settings(BaseSettings):
     # TOML 里用 [[mcp_servers]] 数组表；环境变量 SHIWAR_MCP_SERVERS 传 JSON 数组
     mcp_servers: list[McpServerConfig] = Field(default_factory=list)
 
+    # ---- TUI 显示 ----
+    # 界面默认展示全部信息；关掉某项后对应内容不再渲染
+    tui_show_host: bool = True
+    tui_show_session_id: bool = True
+    tui_show_usage: bool = True
+    tui_show_run_id: bool = True
+    tui_show_steps: bool = True
+
     # 跨字段校验：MCP server 名唯一
     @model_validator(mode="after")
     def _validate_mcp_servers(self) -> Self:
@@ -98,6 +117,16 @@ class Settings(BaseSettings):
                 raise ValueError(f"mcp_servers[{i}].name duplicated: {server.name}")
             seen.add(server.name)
         return self
+
+    # 把扁平配置打包成 TUI 使用的显示开关，界面代码不用依赖整个 Settings
+    def tui_display(self) -> TuiDisplayConfig:
+        return TuiDisplayConfig(
+            show_host=self.tui_show_host,
+            show_session_id=self.tui_show_session_id,
+            show_usage=self.tui_show_usage,
+            show_run_id=self.tui_show_run_id,
+            show_steps=self.tui_show_steps,
+        )
 
     # 声明配置来源优先级：构造参数 > 环境变量 > .env（显式指定时）> TOML > 字段默认值
     @classmethod

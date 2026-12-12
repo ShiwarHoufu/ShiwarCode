@@ -25,6 +25,7 @@ from shiwarcode.core.bus.events import (
     ToolCallFinishedEvent,
     ToolCallStartedEvent,
 )
+from shiwarcode.core.config import TuiDisplayConfig
 from shiwarcode.core.transport.socket_client import IpcError
 from shiwarcode.tui.app import ShiwarTuiApp
 from shiwarcode.tui.widgets import (
@@ -120,12 +121,73 @@ async def test_each_event_mounts_one_line(free_port: int) -> None:
             await app._handle_event(event)
 
         assert _lines(app) == [
-            "▶ run  r1  g",
+            "▶ run  r1",
             "  step 1  planning...",
             "  step 1  done",
             "  usage  in=1 out=2 cache_read=3",
-            "■ run  success  1 steps",
+            "■ success  1 steps",
         ]
+
+
+# 关掉 run_id 后 run 行只保留 goal；子 Agent 的短 id 也一并隐藏
+async def test_run_id_can_be_hidden(free_port: int) -> None:
+    app = ShiwarTuiApp(
+        "127.0.0.1", free_port, display=TuiDisplayConfig(show_run_id=False)
+    )
+    async with app.run_test():
+        await app._handle_event(RunStartedEvent(run_id="r1", goal="g"))
+        await app._handle_event(
+            SubagentStartedEvent(run_id="child1234", parent_run_id="r1", description="plan")
+        )
+
+        assert _lines(app) == ["▶ run", "┌─ plan"]
+
+
+# 关掉 step / usage：不再打印 step 行和 usage 行，run 结束行也不带步数
+async def test_steps_and_usage_can_be_hidden(free_port: int) -> None:
+    app = ShiwarTuiApp(
+        "127.0.0.1",
+        free_port,
+        display=TuiDisplayConfig(show_steps=False, show_usage=False),
+    )
+    async with app.run_test():
+        await app._handle_event(RunStartedEvent(run_id="r1", goal="g"))
+        await app._handle_event(StepStartedEvent(run_id="r1", step=1))
+        await app._handle_event(
+            LlmUsageEvent(
+                run_id="r1",
+                input_tokens=1,
+                output_tokens=2,
+                cache_read_input_tokens=3,
+                cache_creation_input_tokens=0,
+                context_pct=0.72,
+            )
+        )
+        await app._handle_event(StepFinishedEvent(run_id="r1", step=1))
+        await app._handle_event(RunFinishedEvent(run_id="r1", status="success", steps=3))
+
+        assert _lines(app) == ["▶ run  r1", "■ success"]
+        app._update_header("ready")
+        assert "ctx:" not in _header(app).plain
+
+
+# 状态栏的 host 和 session id 各自可隐藏，状态与 ctx 占用率仍显示
+async def test_header_host_and_session_id_can_be_hidden(free_port: int) -> None:
+    app = ShiwarTuiApp(
+        "127.0.0.1",
+        free_port,
+        display=TuiDisplayConfig(show_host=False, show_session_id=False),
+    )
+    async with app.run_test():
+        app._session_id = "sess-1"
+        app._last_context_pct = 0.5
+        app._update_header("ready")
+
+        header = _header(app).plain
+        assert "127.0.0.1" not in header
+        assert "sess-1" not in header
+        assert "ready" in header
+        assert "ctx:50.0%" in header
 
 
 # usage 事件把 context_pct 画进状态栏；70% 以上用黄色
@@ -201,7 +263,7 @@ async def test_failed_run_is_red_and_keeps_the_status(free_port: int) -> None:
             RunFinishedEvent(run_id="r1", status="failed", reason="llm_error", steps=2)
         )
 
-        assert _lines(app) == ["■ run  failed  2 steps"]
+        assert _lines(app) == ["■ failed  2 steps"]
         content = _children(app)[0].content
         assert isinstance(content, Text)
         assert content.spans[0].style == "red"
@@ -504,6 +566,7 @@ async def test_submit_sends_message_and_enters_busy(free_port: int) -> None:
             )
         ]
         assert appended[0].content.plain == "> hello"
+        assert "user-line" in appended[0].classes  # 用户输入行有独立底色
 
         # 一轮结束事件到达后解除 busy
         await app._handle_event(

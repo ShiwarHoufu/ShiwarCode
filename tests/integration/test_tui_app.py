@@ -70,13 +70,13 @@ async def test_tui_shows_live_events(free_port: int) -> None:
             await wait_until(lambda: "● connected" in _status_text(tui))
 
             run_id = await _start_run(host, port)
-            await wait_until(lambda: "■ run  success" in _log_text(tui))
+            await wait_until(lambda: "■ success" in _log_text(tui))
             text = _log_text(tui)
 
-    assert f"▶ run  {run_id}  hello" in text
+    assert f"▶ run  {run_id}" in text
     assert "  step 1  planning..." in text
     assert "  step 1  done" in text
-    assert "■ run  success  1 steps" in text
+    assert "■ success  1 steps" in text
 
 
 # 逐个发布 llm.token 事件后收尾的假 provider
@@ -108,7 +108,7 @@ async def test_tui_streams_tokens_into_one_block(free_port: int) -> None:
             await wait_until(lambda: "● connected" in _status_text(tui))
 
             await _start_run(host, port)
-            await wait_until(lambda: "■ run  success" in _log_text(tui))
+            await wait_until(lambda: "■ success" in _log_text(tui))
 
             view = tui.query_one("#log-view", VerticalScroll)
             blocks = [c for c in view.children if isinstance(c, LLMStreamBlock)]
@@ -137,7 +137,7 @@ async def test_tui_shows_an_expandable_tool_block(free_port: int, tmp_path: Path
             await wait_until(lambda: "● connected" in _status_text(tui))
 
             await _start_run(host, port)
-            await wait_until(lambda: "■ run  success" in _log_text(tui))
+            await wait_until(lambda: "■ success" in _log_text(tui))
 
             blocks = list(tui.query(ToolCallBlock))
             assert len(blocks) == 1
@@ -161,12 +161,12 @@ async def test_tui_replays_a_past_run_on_connect(free_port: int, tmp_path: Path)
 
         tui = ShiwarTuiApp(host, port, replay_run_id=run_id)
         async with tui.run_test():
-            await wait_until(lambda: "■ run  success" in _log_text(tui))
+            await wait_until(lambda: "■ success" in _log_text(tui))
             text = _log_text(tui)
 
-    assert f"▶ run  {run_id}  hello" in text
+    assert f"▶ run  {run_id}" in text
     assert "  step 1  done" in text
-    assert "■ run  success  1 steps" in text
+    assert "■ success  1 steps" in text
 
 
 async def test_tui_reconnects_when_core_restarts(free_port: int) -> None:
@@ -197,7 +197,7 @@ async def test_tui_chat_turn_through_the_input_box(free_port: int, tmp_path: Pat
             await pilot.press("enter")
 
             await wait_until(lambda: "> hello" in _log_text(tui))
-            await wait_until(lambda: "■ run  success" in _log_text(tui))
+            await wait_until(lambda: "■ success" in _log_text(tui))
             await wait_until(lambda: not prompt.disabled)
             session_id = tui._session_id
 
@@ -226,7 +226,7 @@ async def test_tui_permission_allow(free_port: int, tmp_path: Path) -> None:
             await pilot.pause()
             await pilot.press("y")
 
-            await wait_until(lambda: "■ run  success" in _log_text(tui))
+            await wait_until(lambda: "■ success" in _log_text(tui))
             await wait_until(lambda: not prompt.disabled)
 
             blocks = list(tui.query(PermissionBlock))
@@ -255,7 +255,7 @@ async def test_tui_permission_deny(free_port: int, tmp_path: Path) -> None:
             await pilot.pause()
             await pilot.press("n")
 
-            await wait_until(lambda: "■ run  success" in _log_text(tui))
+            await wait_until(lambda: "■ success" in _log_text(tui))
             await wait_until(lambda: not prompt.disabled)
 
             block = tui.query_one(PermissionBlock)
