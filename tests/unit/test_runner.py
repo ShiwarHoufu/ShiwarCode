@@ -414,6 +414,42 @@ async def test_default_project_context_path_is_relative_to_cwd(tmp_path: Path) -
     assert "## Global Context" not in system
 
 
+# workspace_root 决定项目记忆从哪里读：只读 A，不读 B，也不读 cwd
+async def test_workspace_root_scopes_project_context(tmp_path: Path) -> None:
+    root = tmp_path / "A"
+    other = tmp_path / "B"
+    for base, text in ((root, "A RULE"), (other, "B RULE")):
+        (base / ".shiwar").mkdir(parents=True)
+        (base / ".shiwar" / "context.md").write_text(text, encoding="utf-8")
+
+    provider = _CapturingProvider(_end_turn())
+    await AgentRunner(Settings(), provider=provider, runs_dir=tmp_path / "runs").run(
+        "g", workspace_root=root
+    )
+
+    system = str(provider.calls[0]["system"])
+    assert "## Project Context\nA RULE" in system
+    assert "B RULE" not in system
+
+
+# 子 Agent 通过 RegistryOptions 原样继承父 run 的 workspace root
+def test_subagent_inherits_workspace_root(tmp_path: Path) -> None:
+    root = tmp_path / "A"
+    root.mkdir()
+    runner = AgentRunner(Settings(), provider=_MockProvider([]))
+    registry = runner._build_registry(
+        TaskManager(tmp_path / "tasks.json"),
+        provider=_MockProvider([]),
+        bus=EventBus(),
+        run_id="run-1",
+        root=root,
+    )
+
+    spawn_agent = registry.get("spawn_agent")
+    assert spawn_agent is not None
+    assert spawn_agent._options.root == root.resolve()  # type: ignore[attr-defined]
+
+
 # 会话 run 里模型可以调用 note_save，笔记真的落到 notes.md
 async def test_session_run_can_call_note_save(tmp_path: Path) -> None:
     class _NoteProvider:

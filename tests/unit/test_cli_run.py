@@ -183,7 +183,7 @@ def test_cmd_run_exits_with_the_code_from_run_async(
 ) -> None:
     seen: list[str] = []
 
-    async def fake_run_async(goal: str, config: Settings) -> int:
+    async def fake_run_async(goal: str, config: Settings, workspace: str | None = None) -> int:
         seen.append(goal)
         return exit_code
 
@@ -195,7 +195,7 @@ def test_cmd_run_exits_with_the_code_from_run_async(
 
 
 def test_cmd_run_exits_130_on_keyboard_interrupt(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def fake_run_async(goal: str, config: Settings) -> int:
+    async def fake_run_async(goal: str, config: Settings, workspace: str | None = None) -> int:
         raise KeyboardInterrupt
 
     monkeypatch.setattr(run_module, "_run_async", fake_run_async)
@@ -205,12 +205,33 @@ def test_cmd_run_exits_130_on_keyboard_interrupt(monkeypatch: pytest.MonkeyPatch
 
 
 def test_main_dispatches_run_to_cmd_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[str] = []
-    monkeypatch.setattr(main_module, "cmd_run", lambda goal, config: calls.append(goal))
+    calls: list[tuple[str, str | None]] = []
+    monkeypatch.setattr(
+        main_module,
+        "cmd_run",
+        lambda goal, config, workspace=None: calls.append((goal, workspace)),
+    )
     monkeypatch.setattr(main_module, "setup_logging", lambda config: None)
     monkeypatch.setattr(sys, "argv", ["shiwar", "run", "--goal", "test goal"])
     main()
-    assert calls == ["test goal"]
+    assert calls == [("test goal", None)]
+
+
+def test_main_forwards_workspace_to_cmd_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str | None]] = []
+    monkeypatch.setattr(
+        main_module,
+        "cmd_run",
+        lambda goal, config, workspace=None: calls.append((goal, workspace)),
+    )
+    monkeypatch.setattr(main_module, "setup_logging", lambda config: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["shiwar", "run", "--goal", "test goal", "--workspace", r"D:\work\B"],
+    )
+    main()
+    assert calls == [("test goal", r"D:\work\B")]
 
 
 def test_run_requires_goal(

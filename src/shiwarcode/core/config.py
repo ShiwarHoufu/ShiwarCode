@@ -36,9 +36,9 @@ class McpServerConfig(BaseModel):
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_prefix="SHIWAR_",  # .env 里的键同样要带前缀
+        env_prefix="SHIWAR_",  # .env 里的键要带前缀
         env_file=".env",
-        extra="forbid",  # TOML / .env 里的未知键直接报错
+        extra="ignore",  # 忽略未知键
     )
 
     host: str = "127.0.0.1"
@@ -47,11 +47,15 @@ class Settings(BaseSettings):
     log_file: str = "~/.shiwar/logs/core.log"  # 留空则只输出 stderr
     log_format: Literal["text", "json"] = "text"
 
+    # ---- 工作区 / 安全 ----
+    # 允许非 loopback 客户端指定 workspace_root；默认关闭（任意 root = 任意读写）
+    allow_remote_workspace: bool = False
+
     # ---- Agent 循环与 LLM ----
     max_steps: int = Field(default=20, ge=1)  # 单次 run 最多循环多少步
     llm_model: str = "deepseek-flash"  # DeepSeek 模型名，也可用 deepseek-v4-pro
     deepseek_api_key: SecretStr | None = None  # 不设则无法调用 LLM，provider 构造时会报错
-    # 模型上下文窗口大小，用于把 usage 换算成上下文占用率（context_pct）
+    # 模型上下文窗口大小
     llm_context_window: int = Field(default=128_000, ge=1_000)
     # extended thinking 的预算；0 = 关闭。必须小于 max_tokens（provider 里固定 8192）
     llm_thinking_budget: int = Field(default=1024, ge=0, lt=8192)
@@ -70,6 +74,10 @@ class Settings(BaseSettings):
     compact_tool_result_limit: int = Field(default=8_000, ge=1)  # 超过则截断
     compact_tool_result_keep: int = Field(default=4_000, ge=1)  # 截断后保留的前缀
     compact_auto_threshold: float = Field(default=0.85, ge=0.0, le=1.0)  # 0 = 关闭自动压缩
+
+    # ---- 存储路径（daemon 全局，与客户端工作目录无关）----
+    runs_dir: str = "~/.shiwar/runs"  # 每次 run 的事件、任务、摘要产物
+    sessions_dir: str = "~/.shiwar/sessions"  # 会话的 meta / thread / notes
 
     # ---- 分层记忆 ----
     global_context_file: str = "~/.shiwar/context.md"  # 全局记忆：跨项目、跨会话

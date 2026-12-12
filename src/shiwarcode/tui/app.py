@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel
@@ -82,6 +83,8 @@ class ShiwarTuiApp(App[None]):
         self._host = host
         self._port = port
         self._replay_run_id = replay_run_id
+        # TUI 启动目录即本次会话的 workspace；项目 skill / agents 都跟随它
+        self._workspace_root = str(Path.cwd().resolve())
         self._client: SocketClient | None = None
         self._current_llm: LLMStreamBlock | None = None
         self._pending_tool_blocks: dict[str, ToolCallBlock] = {}
@@ -132,7 +135,9 @@ class ShiwarTuiApp(App[None]):
     async def _load_skills(self, client: SocketClient) -> None:
         try:
             result = await client.send_command(
-                "skill.list", {"type": "skill.list"}, timeout=5.0
+                "skill.list",
+                {"type": "skill.list", "workspace_root": self._workspace_root},
+                timeout=5.0,
             )
         except (IpcError, OSError, RuntimeError):
             return
@@ -469,7 +474,12 @@ class ShiwarTuiApp(App[None]):
                 self._replay_run_id = None  # 历史只回放一次，重连时不再重复
 
                 created = await client.send_command(
-                    "session.create", {"type": "session.create", "mode": "chat"}
+                    "session.create",
+                    {
+                        "type": "session.create",
+                        "mode": "chat",
+                        "workspace_root": self._workspace_root,
+                    },
                 )
                 self._session_id = str(created["session_id"])
                 await self._load_skills(client)

@@ -115,7 +115,8 @@ async def test_trace_without_llm_payload(free_port: int, tmp_path: Path) -> None
     llm = [r for r in _records(trace_file) if r["layer"] == "llm"]
     call_data = llm[0]["data"]
     assert call_data["message_count"] == 1
-    assert call_data["tool_count"] == 9  # 八个内置工具 + one_shot 会话的 note_save
+    # 八个内置工具 + spawn_agent / agent_result + one_shot 会话的 note_save
+    assert call_data["tool_count"] == 11
     assert call_data["system_chars"] > 0  # 只记长度，不记 system prompt 原文
     assert "system" not in call_data
     assert "secret answer" not in trace_file.read_text(encoding="utf-8")

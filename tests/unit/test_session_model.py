@@ -37,6 +37,7 @@ def test_to_dict_uses_the_json_field_names() -> None:
         "created_at": "2026-12-09T10:00:00+00:00",
         "updated_at": "2026-12-09T10:01:00+00:00",
         "run_ids": ["run-1"],
+        "workspace_root": None,
     }
 
 
@@ -65,6 +66,17 @@ def test_from_dict_fills_in_optional_fields() -> None:
         updated_at="",
         run_ids=[],
     )
+    assert session.workspace_root is None
+
+
+# workspace_root 随 meta.json 往返；旧 meta.json 没有该键时得到 None
+def test_workspace_root_round_trip() -> None:
+    session = _session(workspace_root=r"D:\work\projA")
+    assert session.to_dict()["workspace_root"] == r"D:\work\projA"
+    assert Session.from_dict(session.to_dict()).workspace_root == r"D:\work\projA"
+
+    old = {k: v for k, v in session.to_dict().items() if k != "workspace_root"}
+    assert Session.from_dict(old).workspace_root is None
 
 
 # 必填字段缺失

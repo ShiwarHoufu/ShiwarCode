@@ -2,6 +2,7 @@ import asyncio
 import json
 import sys
 import time
+from pathlib import Path
 
 from pydantic import BaseModel
 
@@ -123,7 +124,10 @@ async def _handle_permission(
 
 
 # 异步核心
-async def _run_async(goal: str, config: Settings) -> int:
+async def _run_async(goal: str, config: Settings, workspace: str | None = None) -> int:
+    # 客户端当前目录就是 workspace；--workspace 可显式覆盖
+    root = Path(workspace).expanduser().resolve() if workspace else Path.cwd().resolve()
+
     # 实例化客户端并建立 TCP 连接
     client = SocketClient(config.host, config.port)
     try:
@@ -153,7 +157,10 @@ async def _run_async(goal: str, config: Settings) -> int:
     exit_code = 1
     try:
         await client.send_command("event.subscribe", {"type": "event.subscribe", "topics": _TOPICS})
-        await client.send_command("agent.run", {"type": "agent.run", "goal": goal})
+        await client.send_command(
+            "agent.run",
+            {"type": "agent.run", "goal": goal, "workspace_root": str(root)},
+        )
         # run.finished 和"连接断了"谁先来算谁：否则 core 挂掉后客户端会一直卡在这一行
         done, _pending = await asyncio.wait(
             {finished_task, loop_task}, return_when=asyncio.FIRST_COMPLETED
@@ -182,10 +189,10 @@ async def _run_async(goal: str, config: Settings) -> int:
 
 
 # 执行 shiwar run --goal "..." 命令
-def cmd_run(goal: str, config: Settings) -> None:
+def cmd_run(goal: str, config: Settings, workspace: str | None = None) -> None:
     use_utf8_output()
     try:
-        exit_code = asyncio.run(_run_async(goal, config))
+        exit_code = asyncio.run(_run_async(goal, config, workspace))
     except KeyboardInterrupt:
         sys.exit(130)  # 只断开客户端；core 里的 run 会继续跑完
     sys.exit(exit_code)

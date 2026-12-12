@@ -22,7 +22,7 @@ class ListDirTool(BaseTool):
     name = "list_dir"
     description = (
         "List the contents of a directory as a tree. "
-        "Path must be relative to the current working directory. "
+        "Path must be relative to the workspace root. "
         "Directories come first, then files, each sorted by name; "
         "hidden entries (starting with .) are included. "
         f"Maximum depth is {_MAX_DEPTH} levels, maximum total entries is {_MAX_ENTRIES}."

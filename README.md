@@ -55,13 +55,16 @@ SHIWAR_PORT=8000 uv run shiwar-core   # 临时换端口
 - 前台运行，`Ctrl+C` 停止。
 - 默认监听 `127.0.0.1:7438`。
 - 所有客户端共享同一个 core；停机时会取消正在执行的 run 并写出 `run.finished(cancelled)`。
+- 只有本机（loopback）客户端能指定 `workspace_root`；`SHIWAR_HOST=0.0.0.0` 时默认拒绝远程 root，
+  除非显式设置 `SHIWAR_ALLOW_REMOTE_WORKSPACE=true`（等同于允许远程读写本机任意路径，谨慎开启）。
 
 ### `shiwar` — CLI
 
 ```bash
 uv run shiwar --version              # 打印版本号
 uv run shiwar ping                   # 探测 core 是否存活，打印版本 / uptime / 延迟
-uv run shiwar run --goal "..."       # 一次性任务；实时流式打印 token 和工具调用
+uv run shiwar run --goal "..."       # 一次性任务；以当前目录为 workspace
+uv run shiwar run --goal "..." --workspace DIR   # 显式指定 workspace
 uv run shiwar chat                   # 多轮交互会话；支持 /skill、/compact
 uv run shiwar trace [RUN_ID]         # 查看 trace 时间线
 ```
@@ -108,31 +111,6 @@ uv run shiwar-tui --replay RUN_ID    # 连接时回放某次 run 的历史事件
 
 环境变量统一带 `SHIWAR_` 前缀；TOML 里直接用字段名（如 `port`、`max_steps`）。`extra="forbid"`，出现未定义的键会直接启动失败。
 
-| 变量 | 默认值 | 说明 |
-|---|---|---|
-| `SHIWAR_HOST` | `127.0.0.1` | core 监听地址 |
-| `SHIWAR_PORT` | `7438` | core 监听端口 |
-| `SHIWAR_LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` |
-| `SHIWAR_LOG_FILE` | `~/.shiwar/logs/core.log` | 留空则只输出 stderr |
-| `SHIWAR_LOG_FORMAT` | `text` | `text` / `json` |
-| `SHIWAR_MAX_STEPS` | `20` | 单次 run 最多循环步数 |
-| `SHIWAR_LLM_MODEL` | `deepseek-flash` | 也可用 `deepseek-v4-pro` |
-| `SHIWAR_LLM_CONTEXT_WINDOW` | `128000` | 上下文窗口大小，用于把 usage 换算成占用率 |
-| `SHIWAR_LLM_THINKING_BUDGET` | `1024` | extended thinking 预算；`0` = 关闭，必须小于 8192 |
-| `SHIWAR_DEEPSEEK_API_KEY` | — | 必填，否则 `agent.run` / `session.send_message` 返回配置错误 |
-| `SHIWAR_TRACE_ENABLED` | `true` | 是否写 trace |
-| `SHIWAR_TRACE_FILE` | `~/.shiwar/traces/core.jsonl` | trace 文件位置 |
-| `SHIWAR_TRACE_INCLUDE_LLM_PAYLOAD` | `true` | `false` 时 trace 只记条数/用量，不落完整 prompt |
-| `SHIWAR_PERMISSION_TIMEOUT_S` | `60` | 审批超时秒数；`0` = 不超时 |
-| `SHIWAR_PERMISSION_POLICY_FILE` | `~/.shiwar/policy.toml` | always 决策的持久化文件 |
-| `SHIWAR_COMPACT_AUTO_THRESHOLD` | `0.85` | 自动压缩阈值；`0` = 关闭 |
-| `SHIWAR_COMPACT_TOOL_RESULT_LIMIT` | `8000` | tool_result 超过该字符数时截断 |
-| `SHIWAR_COMPACT_TOOL_RESULT_KEEP` | `4000` | 截断后保留的前缀字符数 |
-| `SHIWAR_GLOBAL_CONTEXT_FILE` | `~/.shiwar/context.md` | Global 记忆文件；空字符串关闭该层 |
-| `SHIWAR_PROJECT_CONTEXT_FILE` | `.shiwar/context.md` | Project 记忆文件（相对 cwd）；空字符串关闭该层 |
-| `SHIWAR_MCP_SERVERS` | `[]` | MCP server 列表，JSON 数组；推荐在 TOML 里用 `[[mcp_servers]]` |
-| `SHIWAR_CONFIG` | `~/.shiwar/config.toml` | 只能作为真实环境变量设置 |
-
 TOML 示例：
 
 ```toml
@@ -146,22 +124,33 @@ compact_auto_threshold = 0.85
 compact_tool_result_limit = 8000
 compact_tool_result_keep = 4000
 llm_thinking_budget = 1024
+
+# 运行产物位置；默认在 ~/.shiwar 下
+runs_dir = "~/.shiwar/runs"
+sessions_dir = "~/.shiwar/sessions"
+allow_remote_workspace = false
 ```
 
 ---
 
 ## 数据目录
 
-所有路径都相对启动 core 时的工作目录（测试里会切到临时目录）：
+**项目级配置跟随 workspace**（客户端启动目录；`--workspace` 可覆盖）：
 
 ```
 <workspace>/
-├── .shiwar/
-│   ├── context.md              # Project 记忆（可选，手写）
-│   ├── agents/<name>.toml      # 项目级 Agent 角色（覆盖用户 / 内建）
-│   └── skills/
-│       ├── <name>.md           # 项目级 skill
-│       └── <name>/SKILL.md     # 目录式 skill
+└── .shiwar/
+    ├── context.md              # Project 记忆（可选，手写）
+    ├── agents/<name>.toml      # 项目级 Agent 角色（覆盖用户 / 内建）
+    └── skills/
+        ├── <name>.md           # 项目级 skill
+        └── <name>/SKILL.md     # 目录式 skill
+```
+
+**运行产物是 daemon 全局的**（默认在 `~/.shiwar`，可用 `runs_dir` / `sessions_dir` 覆盖）：
+
+```
+~/.shiwar/
 ├── runs/<run_id>/
 │   ├── events.jsonl            # 本次 run 的完整事件流
 │   ├── tasks.json              # agent 用 task_* 工具创建的任务
@@ -169,22 +158,19 @@ llm_thinking_budget = 1024
 ├── runs/<child_run_id>/        # 子 Agent 的 run 目录，与父 run 平级
 │   ├── events.jsonl
 │   └── tasks.json
-└── sessions/<sid>/
-    ├── meta.json               # id / mode / status / title / run_ids
-    ├── thread.jsonl            # 多轮对话历史记录（包含 thinking 块）
-    ├── thread_<ts>.jsonl.bak   # 每次压缩前自动备份的完整历史
-    ├── summary_<ts>.md         # 每次压缩的摘要原文
-    └── notes.md                # note_save 沉淀的持久事实
+├── sessions/<sid>/
+│   ├── meta.json               # id / mode / status / title / run_ids / workspace_root
+│   ├── thread.jsonl            # 多轮对话历史记录（包含 thinking 块）
+│   ├── thread_<ts>.jsonl.bak   # 每次压缩前自动备份的完整历史
+│   ├── summary_<ts>.md         # 每次压缩的摘要原文
+│   └── notes.md                # note_save 沉淀的持久事实
+├── context.md                  # Global 记忆（跨项目、跨会话，用户手写）
+├── agents/<name>.toml          # 用户级 Agent 角色
+├── skills/                     # 用户级 skill
+├── traces/core.jsonl           # 系统级 trace
+├── logs/core.log               # 守护进程日志（可关闭）
+└── policy.toml                 # 跨 session 的权限决策（always_allow / always_deny）
 ```
-
-另外：
-
-- `~/.shiwar/context.md`：Global 记忆（跨项目、跨会话，用户手写）。
-- `~/.shiwar/agents/<name>.toml`：用户级 Agent 角色。
-- `~/.shiwar/skills/`：用户级 skill。
-- `~/.shiwar/traces/core.jsonl`：系统级 trace。
-- `~/.shiwar/logs/core.log`：守护进程日志（可关闭）。
-- `~/.shiwar/policy.toml`：跨 session 的权限决策（`always_allow` / `always_deny`）。
 
 ---
 
@@ -220,7 +206,7 @@ llm_thinking_budget = 1024
 | `subagent_type` | 角色名；留空使用默认提示和子 Agent 默认工具集 |
 
 ```toml
-# .shiwar/agents/tester.toml
+# <workspace>/.shiwar/agents/tester.toml
 [agent]
 description = "测试 agent"
 system_prompt = """
@@ -236,11 +222,11 @@ model = ""            # 留空复用父 provider；非空时按模型新建 prov
 
 Skill 是用 Markdown 写的可复用工作流。在会话里发 `/name args` 触发；`args` 会替换正文中的 `$ARGUMENTS`。
 
-文件位置（同名时项目 > 用户 > 内建）：
+文件位置（同名时项目 > 用户 > 内建；项目的 `.shiwar/skills` 相对客户端 workspace root）：
 
 ```
-.shiwar/skills/<name>.md
-.shiwar/skills/<name>/SKILL.md
+<workspace>/.shiwar/skills/<name>.md
+<workspace>/.shiwar/skills/<name>/SKILL.md
 ~/.shiwar/skills/<name>.md
 ~/.shiwar/skills/<name>/SKILL.md
 ```
@@ -371,4 +357,4 @@ src/shiwarcode/
 
 - `tests/unit/`：不联网、不依赖 daemon，用 `tmp_path` 和假 provider。
 - `tests/integration/`：大部分会 spawn 真实 core 子进程；需要真实 API 的用例在没 key 时自动 skip。
-- 测试里 `isolated_env` 会把 cwd 切到临时目录，并把权限策略文件、Global 记忆文件指到 tmp，不会污染仓库的 `runs/`、`sessions/` 或真实 home。
+- 测试里 `isolated_env` 会把 cwd 切到临时目录，并把权限策略、记忆文件、`runs` / `sessions` 目录都指到 tmp，不会污染真实 `~/.shiwar`。

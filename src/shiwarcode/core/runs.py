@@ -2,7 +2,7 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
-RUNS_DIR = Path("runs")  # 相对当前工作目录；read_file 工具也以工作目录为根
+RUNS_DIR = Path("runs")  # 模块级默认值；CoreApp 启动时注入 config.runs_dir（~/.shiwar/runs）
 
 
 # 返回指定 run_id 对应的目录路径

@@ -32,6 +32,9 @@ def isolated_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setenv("SHIWAR_PERMISSION_POLICY_FILE", str(tmp_path / "policy.toml"))
     # 分层记忆也不能读开发者真实 home；project 默认相对 cwd（已切到 tmp）
     monkeypatch.setenv("SHIWAR_GLOBAL_CONTEXT_FILE", str(tmp_path / "global_context.md"))
+    # run / session 产物同样不能落到真实 ~/.shiwar
+    monkeypatch.setenv("SHIWAR_RUNS_DIR", str(tmp_path / "runs"))
+    monkeypatch.setenv("SHIWAR_SESSIONS_DIR", str(tmp_path / "sessions"))
     monkeypatch.chdir(tmp_path)
     return tmp_path
 
@@ -56,6 +59,8 @@ def daemon_env(port: int, tmp_path: Path) -> dict[str, str]:
         SHIWAR_TRACE_ENABLED="false",  # 跑测试不要往 ~/.shiwar/traces 里堆记录
         SHIWAR_PERMISSION_POLICY_FILE=str(tmp_path / "policy.toml"),
         SHIWAR_GLOBAL_CONTEXT_FILE=str(tmp_path / "global_context.md"),
+        SHIWAR_RUNS_DIR=str(tmp_path / "runs"),
+        SHIWAR_SESSIONS_DIR=str(tmp_path / "sessions"),
         SHIWAR_MCP_SERVERS="[]",  # 不读开发者真实配置里的 MCP server
     )
     return env

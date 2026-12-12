@@ -21,7 +21,7 @@ class WriteFileTool(BaseTool):
     description = (
         "Write text content to a file, creating it (and any parent directories) if it "
         "does not exist, or overwriting it if it does. "
-        "Path must be relative to the current working directory. "
+        "Path must be relative to the workspace root. "
         "Content size is limited to 1 MB."
     )
     input_schema: dict[str, Any] = {
@@ -29,7 +29,7 @@ class WriteFileTool(BaseTool):
         "properties": {
             "path": {
                 "type": "string",
-                "description": "Relative path to the file (relative to current working directory).",
+                "description": "Relative path to the file (relative to the workspace root).",
             },
             "content": {
                 "type": "string",

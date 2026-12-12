@@ -15,7 +15,7 @@ from shiwarcode.core.session.model import Session
 
 logger = logging.getLogger(__name__)
 
-SESSIONS_DIR = Path("sessions")  # 相对当前工作目录，和 runs/ 并列
+SESSIONS_DIR = Path("sessions")  # 模块级默认值；CoreApp 启动时注入 config.sessions_dir
 MessageContent = str | list[dict[str, Any]]
 
 

@@ -89,6 +89,18 @@ def test_agent_run_command_roundtrip() -> None:
     cmd2 = AgentRunCommand.model_validate_json(cmd.model_dump_json())
     assert cmd2.type == "agent.run"
     assert cmd2.goal == "总结 README"
+    assert cmd2.workspace_root is None
+
+
+def test_workspace_root_round_trips_through_commands() -> None:
+    root = r"D:\work\projA"
+    for cmd in (
+        AgentRunCommand(goal="g", workspace_root=root),
+        SessionCreateCommand(workspace_root=root),
+        SkillListCommand(workspace_root=root),
+    ):
+        assert cmd.model_dump()["workspace_root"] == root
+        assert type(cmd).model_validate_json(cmd.model_dump_json()).workspace_root == root
 
 
 def test_agent_run_command_rejects_empty_goal() -> None:
@@ -131,6 +143,7 @@ def test_session_create_command_defaults() -> None:
     assert cmd.type == "session.create"
     assert cmd.mode == "chat"
     assert cmd.title == ""
+    assert cmd.workspace_root is None
 
 
 def test_session_create_command_roundtrip() -> None:
@@ -238,6 +251,7 @@ def test_permission_respond_rejects_invalid_decision() -> None:
 def test_skill_list_command_defaults() -> None:
     cmd = SkillListCommand()
     assert cmd.type == "skill.list"
+    assert cmd.workspace_root is None
     assert SkillListCommand.model_validate_json(cmd.model_dump_json()) == cmd
 
 

@@ -21,9 +21,11 @@ def write_env(path: Path, text: str) -> Path:
 
 
 def test_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
-    # isolated_env 会注入策略 / 记忆文件路径；这里要看真正的字段默认值
+    # isolated_env 会注入策略 / 记忆 / 存储路径；这里要看真正的字段默认值
     monkeypatch.delenv("SHIWAR_PERMISSION_POLICY_FILE", raising=False)
     monkeypatch.delenv("SHIWAR_GLOBAL_CONTEXT_FILE", raising=False)
+    monkeypatch.delenv("SHIWAR_RUNS_DIR", raising=False)
+    monkeypatch.delenv("SHIWAR_SESSIONS_DIR", raising=False)
     s = Settings()
     assert s.host == "127.0.0.1"
     assert s.port == 7438
@@ -44,6 +46,9 @@ def test_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.compact_auto_threshold == 0.85
     assert s.global_context_file == "~/.shiwar/context.md"
     assert s.project_context_file == ".shiwar/context.md"
+    assert s.runs_dir == "~/.shiwar/runs"
+    assert s.sessions_dir == "~/.shiwar/sessions"
+    assert s.allow_remote_workspace is False
 
 
 def test_toml_overrides_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -303,6 +308,35 @@ def test_invalid_compact_auto_threshold_raises(
     monkeypatch.setenv("SHIWAR_COMPACT_AUTO_THRESHOLD", value)
     with pytest.raises(ValidationError):
         Settings()
+
+
+def test_allow_remote_workspace_can_be_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_ALLOW_REMOTE_WORKSPACE", "true")
+    assert Settings().allow_remote_workspace is True
+
+
+def test_allow_remote_workspace_rejects_non_bool(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_ALLOW_REMOTE_WORKSPACE", "maybe")
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_storage_dirs_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SHIWAR_RUNS_DIR", "/tmp/my-runs")
+    monkeypatch.setenv("SHIWAR_SESSIONS_DIR", "/tmp/my-sessions")
+    s = Settings()
+    assert s.runs_dir == "/tmp/my-runs"
+    assert s.sessions_dir == "/tmp/my-sessions"
+
+
+def test_storage_dirs_from_toml(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("SHIWAR_RUNS_DIR", raising=False)
+    monkeypatch.delenv("SHIWAR_SESSIONS_DIR", raising=False)
+    toml = 'runs_dir = "runs-here"\nsessions_dir = "sessions-here"\n'
+    use_toml(monkeypatch, tmp_path / "config.toml", toml)
+    s = Settings()
+    assert s.runs_dir == "runs-here"
+    assert s.sessions_dir == "sessions-here"
 
 
 def test_memory_files_from_env(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,6 +1,8 @@
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from shiwarcode.core.bus.event_bus import EventBus
 from shiwarcode.core.llm.types import LlmResponse
 from shiwarcode.core.session.model import Session
@@ -154,3 +156,20 @@ def test_root_includes_mcp_tools_last(tmp_path: Path) -> None:
     mcp_tool = _NamedTool("fake__echo")
     names = _names(_options(tmp_path, mcp_tools=[mcp_tool]))
     assert names[-1] == "fake__echo"
+
+
+# registry 的 root 就是文件工具的边界：能读 A 内，读不到 A 外
+async def test_root_scopes_file_tools(tmp_path: Path) -> None:
+    root = tmp_path / "A"
+    outside = tmp_path / "B"
+    root.mkdir()
+    outside.mkdir()
+    (root / "a.txt").write_text("inside A", encoding="utf-8")
+    (outside / "b.txt").write_text("inside B", encoding="utf-8")
+
+    registry = build_registry(_options(root))
+    read_file = registry.get("read_file")
+    assert read_file is not None
+    assert (await read_file.invoke({"path": "a.txt"})).content == "inside A"
+    with pytest.raises(PermissionError):
+        await read_file.invoke({"path": str(outside / "b.txt")})

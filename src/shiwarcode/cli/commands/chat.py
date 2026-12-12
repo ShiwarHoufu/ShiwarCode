@@ -1,5 +1,6 @@
 import asyncio
 import sys
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel
@@ -158,7 +159,12 @@ async def _chat_async(config: Settings) -> int:
             "event.subscribe", {"type": "event.subscribe", "topics": _TOPICS}
         )
         created = await client.send_command(
-            "session.create", {"type": "session.create", "mode": "chat"}
+            "session.create",
+            {
+                "type": "session.create",
+                "mode": "chat",
+                "workspace_root": str(Path.cwd().resolve()),
+            },
         )
         session_id = str(created["session_id"])
         print(f"[session] {session_id}")

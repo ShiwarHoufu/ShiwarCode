@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Callable
 from pathlib import Path
 
+from shiwarcode.core.agents.loader import AgentProfileLoader
 from shiwarcode.core.bus.event_bus import EventBus, EventHandler
 from shiwarcode.core.bus.events import RunFinishedEvent, RunStartedEvent
 from shiwarcode.core.bus.writer import EventWriter
@@ -12,7 +13,7 @@ from shiwarcode.core.llm.base import LLMProvider
 from shiwarcode.core.llm.provider import DeepSeekProvider
 from shiwarcode.core.loop import AgentLoop
 from shiwarcode.core.mcp.server import McpServerManager
-from shiwarcode.core.memory.loader import load_context_file
+from shiwarcode.core.memory.loader import load_context_file, load_project_context
 from shiwarcode.core.permissions.manager import PermissionManager
 from shiwarcode.core.runs import RUNS_DIR, ensure_run_dir, events_file, new_run_id
 from shiwarcode.core.session.model import Session
@@ -78,10 +79,13 @@ class AgentRunner:
         tool_whitelist: list[str] | None = None,
         provider: LLMProvider | None = None,
         bus: EventBus | None = None,
+        root: Path | None = None,
     ) -> ToolRegistry:
+        # 直接调用（测试 / 独立使用）时回退到 cwd；run() 总是传入已解析的 workspace root
+        root = (root or Path.cwd()).resolve()
         return build_registry(
             RegistryOptions(
-                root=Path.cwd(),
+                root=root,
                 task_manager=task_manager,
                 scope="root",
                 depth=0,
@@ -100,6 +104,8 @@ class AgentRunner:
                 runs_dir=self._runs_dir,
                 max_steps=self._config.max_steps,
                 provider_factory=self._provider_factory,
+                # 子 Agent 的角色配置跟随本次 run 的 workspace
+                profile_loader=AgentProfileLoader(project_dir=root / ".shiwar" / "agents"),
             )
         )
 
@@ -124,7 +130,11 @@ class AgentRunner:
         store: SessionStore | None = None,
         system_prompt_override: str | None = None,
         tool_whitelist: list[str] | None = None,
+        workspace_root: Path | None = None,
     ) -> Path:
+        # 本次 run 的工作区边界：工具、项目记忆、项目 skills / agents 都以它为准
+        root = (workspace_root or Path.cwd()).resolve()
+
         # 先构造 provider：缺 API key 时在产生任何副作用（建 run 目录）之前就失败
         provider: LLMProvider = self._provider or build_provider(self._config)
         if self._trace is not None:  # 包一层：每次 chat() 前后写 trace
@@ -158,6 +168,7 @@ class AgentRunner:
             tool_whitelist=tool_whitelist,
             provider=provider,
             bus=bus,
+            root=root,
         )
 
         # 收尾时只追加基线之后的消息；如果发生压缩，会更新该基线
@@ -198,7 +209,7 @@ class AgentRunner:
             max_steps=self._config.max_steps,
             session_notes=notes,
             global_context=load_context_file(self._config.global_context_file),
-            project_context=load_context_file(self._config.project_context_file),
+            project_context=load_project_context(root, self._config.project_context_file),
             system_prompt_override=system_prompt_override,
             messages=[dict(m) for m in history],
         )

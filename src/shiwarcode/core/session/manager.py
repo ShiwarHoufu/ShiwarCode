@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from shiwarcode.core.bus.envelope import (
@@ -44,6 +45,7 @@ class Runner(Protocol):
         store: SessionStore | None = None,
         system_prompt_override: str | None = None,
         tool_whitelist: list[str] | None = None,
+        workspace_root: Path | None = None,
     ) -> Any: ...
 
 
@@ -66,12 +68,19 @@ class SessionManager:
         self._runner_factory = runner_factory
         self._bus = bus
         self._provider_factory = provider_factory
-        self._skill_loader = skill_loader or SkillLoader()
+        # 测试注入优先；生产环境按每个 session 的 workspace_root 现造 loader
+        self._skill_loader = skill_loader
         self._sessions: dict[str, Session] = {}
         self._locks: dict[str, asyncio.Lock] = {}
 
     # 创建新 session，写入 meta.json 并发布 session.created
-    async def create(self, mode: SessionMode, title: str = "") -> Session:
+    async def create(
+        self,
+        mode: SessionMode,
+        title: str = "",
+        *,
+        workspace_root: Path | None = None,
+    ) -> Session:
         sid = new_session_id()
         ts = _now()
         session = Session(
@@ -82,6 +91,7 @@ class SessionManager:
             created_at=ts,
             updated_at=ts,
             run_ids=[],
+            workspace_root=str(workspace_root) if workspace_root is not None else None,
         )
         self._sessions[sid] = session
         self._locks[sid] = asyncio.Lock()
@@ -118,7 +128,7 @@ class SessionManager:
                 name, _, rest = content[1:].partition(" ")
                 arguments = rest.strip()
                 try:
-                    skill = self._skill_loader.resolve(name)
+                    skill = self._skill_loader_for(session).resolve(name)
                 except SkillError:
                     skill = None
                 if skill is not None:
@@ -156,6 +166,9 @@ class SessionManager:
                     store=self._store,
                     system_prompt_override=system_prompt_override,
                     tool_whitelist=tool_whitelist,
+                    workspace_root=(
+                        Path(session.workspace_root) if session.workspace_root else None
+                    ),
                 )
             finally:
                 # run 失败或取消也要给客户端一个结尾事件，否则 TUI 会一直停在 busy
@@ -257,6 +270,13 @@ class SessionManager:
     async def get_history(self, sid: str) -> list[dict[str, Any]]:
         self._get_session(sid)
         return self._store.read_messages(sid)
+
+    # 按 session 绑定的 workspace 取项目 skill 目录；没有绑定时回退到 cwd
+    def _skill_loader_for(self, session: Session) -> SkillLoader:
+        if self._skill_loader is not None:  # 测试注入优先
+            return self._skill_loader
+        root = Path(session.workspace_root) if session.workspace_root else Path.cwd()
+        return SkillLoader(project_dir=root / ".shiwar" / "skills")
 
     # 从内存索引取 session；不存在时抛结构化错误
     def _get_session(self, sid: str) -> Session:

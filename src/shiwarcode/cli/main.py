@@ -20,6 +20,11 @@ def main() -> None:
 
     run_parser = subparsers.add_parser("run", help="Run an agent task")
     run_parser.add_argument("--goal", required=True, help="Goal for the agent to accomplish")
+    run_parser.add_argument(
+        "--workspace",
+        default=None,
+        help="Workspace root for this run (default: current directory)",
+    )
 
     trace_parser = subparsers.add_parser("trace", help="View the system trace log")
     trace_parser.add_argument("run_id", nargs="?", default=None, help="Filter by run ID")
@@ -46,7 +51,7 @@ def main() -> None:
     elif args.command == "chat":
         cmd_chat(config)
     elif args.command == "run":
-        cmd_run(args.goal, config)
+        cmd_run(args.goal, config, args.workspace)
     elif args.command == "trace":
         cmd_trace(
             args.run_id,

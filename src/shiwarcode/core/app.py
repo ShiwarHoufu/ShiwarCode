@@ -51,15 +51,26 @@ from shiwarcode.core.mcp.server import McpServerManager
 from shiwarcode.core.permissions.manager import PermissionManager
 from shiwarcode.core.runner import AgentRunner, build_provider
 from shiwarcode.core.runs import events_file, new_run_id
-from shiwarcode.core.session import SESSIONS_DIR, SessionManager, SessionStore
+from shiwarcode.core.session import SessionManager, SessionStore
 from shiwarcode.core.skills.loader import SkillLoader
 from shiwarcode.core.trace.provider import TracingProvider
 from shiwarcode.core.trace.record import TraceRecord
 from shiwarcode.core.trace.writer import TraceWriter
 from shiwarcode.core.transport.ipc_broadcaster import IpcEventBroadcaster, matches_topic
 from shiwarcode.core.transport.socket_server import SocketServer
+from shiwarcode.core.workspace import resolve_workspace_root
 
 logger = logging.getLogger(__name__)
+
+
+# 取连接来源 IP；peername 正常是 (host, port) 或 IPv6 的 (host, port, flow, scope)
+def _peer_ip(writer: asyncio.StreamWriter | None) -> str | None:
+    if writer is None:  # 测试直接调用 handler 时没有连接，按本机处理
+        return None
+    peer = writer.get_extra_info("peername")
+    if isinstance(peer, tuple) and peer:
+        return str(peer[0])
+    return None
 
 
 class CoreApp:
@@ -72,6 +83,12 @@ class CoreApp:
         self._start_time = time.monotonic()
         self._config = config
         self._provider = provider
+        # replay 走 handler，不启动服务器也会用到；run() 里按最终配置再校准一次
+        self._runs_dir = (
+            Path(config.runs_dir).expanduser()
+            if config is not None
+            else Path("~/.shiwar/runs").expanduser()
+        )
         # 全局总线：run 的事件、事件落盘、IPC 广播都挂在这一条上
         self._bus = EventBus()
         self._broadcaster = IpcEventBroadcaster()
@@ -82,8 +99,6 @@ class CoreApp:
         self._sessions: SessionManager | None = None
         # 权限管理器同样在 run() 里创建：它依赖 config 里的超时和策略文件路径
         self._permissions: PermissionManager | None = None
-        # skill 列表只依赖 cwd 与 ~，构造时无需启动服务器即可读取
-        self._skills = SkillLoader()
         # MCP 连接在 run() 里建立，停机时统一关闭
         self._mcp_manager: McpServerManager | None = None
         # 全局单 run：事件还没有 run 级 scope，并发 run 会在客户端交错
@@ -176,6 +191,13 @@ class CoreApp:
     ) -> AgentRunResult:
         cmd = AgentRunCommand.model_validate(params)
         config = self._require_config()
+        # 先校验 root 再抢 run 槽位：校验失败不能占着全局唯一槽位
+        root = resolve_workspace_root(
+            cmd.workspace_root,
+            default=Path.cwd(),
+            peer_ip=_peer_ip(writer),
+            allow_remote=config.allow_remote_workspace,
+        )
 
         # 前置校验：AgentRunner 缺 key 会在任何事件之前抛错，放进后台 task 就没人知道了
         key = config.deepseek_api_key
@@ -189,7 +211,9 @@ class CoreApp:
         self._reserve_run(RUN_IN_PROGRESS, "a run is already in progress")
         try:
             sessions = self._require_sessions()
-            session = await sessions.create(mode="one_shot", title=cmd.goal[:40])
+            session = await sessions.create(
+                mode="one_shot", title=cmd.goal[:40], workspace_root=root
+            )
             run_id = new_run_id()
             self._launch(
                 sessions.send_message(session.id, cmd.goal, run_id=run_id), run_id
@@ -204,7 +228,15 @@ class CoreApp:
         self, params: dict[str, Any], writer: asyncio.StreamWriter
     ) -> SessionCreateResult:
         cmd = SessionCreateCommand.model_validate(params)
-        session = await self._require_sessions().create(mode=cmd.mode, title=cmd.title)
+        root = resolve_workspace_root(
+            cmd.workspace_root,
+            default=Path.cwd(),
+            peer_ip=_peer_ip(writer),
+            allow_remote=self._require_config().allow_remote_workspace,
+        )
+        session = await self._require_sessions().create(
+            mode=cmd.mode, title=cmd.title, workspace_root=root
+        )
         return SessionCreateResult(session_id=session.id, status=session.status)
 
     # 向会话发消息；整轮 run 结束后才返回 run_id
@@ -258,7 +290,14 @@ class CoreApp:
     async def _skill_list_handler(
         self, params: dict[str, Any], writer: asyncio.StreamWriter
     ) -> SkillListResult:
-        SkillListCommand.model_validate(params)
+        cmd = SkillListCommand.model_validate(params)
+        root = resolve_workspace_root(
+            cmd.workspace_root,
+            default=Path.cwd(),
+            peer_ip=_peer_ip(writer),
+            allow_remote=self._require_config().allow_remote_workspace,
+        )
+        loader = SkillLoader(project_dir=root / ".shiwar" / "skills")
         skills = [
             SkillInfo(
                 name=skill.name,
@@ -266,7 +305,7 @@ class CoreApp:
                 allowed_tools=list(skill.allowed_tools),
                 source=skill.source,
             )
-            for skill in self._skills.list_all()
+            for skill in loader.list_all()
         ]
         return SkillListResult(skills=skills)
 
@@ -311,7 +350,7 @@ class CoreApp:
     def _read_replay_lines(self, run_id: str | None, topics: list[str]) -> list[str]:
         if run_id is None:
             return []
-        path = events_file(run_id)
+        path = events_file(run_id, self._runs_dir)
         if not path.exists():
             return []
 
@@ -343,6 +382,8 @@ class CoreApp:
         self._start_time = time.monotonic()
         config = self._config or get_config()
         self._config = config
+        # 存储目录全局化：不随 daemon 启动目录变化
+        self._runs_dir = Path(config.runs_dir).expanduser()
         setup_logging(config)
 
         # trace：按配置创建，写文件和订阅总线都要在服务器启动前完成
@@ -372,7 +413,7 @@ class CoreApp:
         # 会话管理器：每次 run 现造一个 AgentRunner，共享同一条总线、trace 和权限管理器
         self._sessions = SessionManager(
             SessionStore(
-                SESSIONS_DIR,
+                Path(config.sessions_dir).expanduser(),
                 tool_result_limit=config.compact_tool_result_limit,
                 tool_result_keep=config.compact_tool_result_keep,
             ),
@@ -383,6 +424,7 @@ class CoreApp:
                 trace=self._trace,
                 permission_manager=self._permissions,
                 mcp_manager=self._mcp_manager,
+                runs_dir=self._runs_dir,
             ),
             bus=self._bus,
             provider_factory=self._compact_provider,

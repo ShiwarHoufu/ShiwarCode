@@ -20,6 +20,8 @@ class PongResult(BaseModel):
 class AgentRunCommand(BaseModel):
     type: Literal["agent.run"] = "agent.run"
     goal: str = Field(min_length=1)
+    # 客户端工作目录；None 表示旧客户端，回退到 daemon 的 cwd
+    workspace_root: str | None = None
 
 
 class AgentRunResult(BaseModel):
@@ -41,6 +43,8 @@ class SessionCreateCommand(BaseModel):
     type: Literal["session.create"] = "session.create"
     mode: SessionMode = "chat"
     title: str = ""
+    # 会话绑定到客户端工作目录；None 表示回退到 daemon 的 cwd
+    workspace_root: str | None = None
 
 
 class SessionCreateResult(BaseModel):
@@ -104,6 +108,8 @@ class SessionCompactResult(BaseModel):
 
 class SkillListCommand(BaseModel):
     type: Literal["skill.list"] = "skill.list"
+    # 按客户端工作目录查找项目级 skill；None 表示回退到 daemon 的 cwd
+    workspace_root: str | None = None
 
 
 class SkillInfo(BaseModel):

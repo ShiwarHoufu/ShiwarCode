@@ -54,6 +54,7 @@ class _FakeRunner:
         store: SessionStore | None = None,
         system_prompt_override: str | None = None,
         tool_whitelist: list[str] | None = None,
+        workspace_root: Path | None = None,
     ) -> None:
         self.seen = {
             "goal": goal,
@@ -62,6 +63,7 @@ class _FakeRunner:
             "store": store,
             "system_prompt_override": system_prompt_override,
             "tool_whitelist": tool_whitelist,
+            "workspace_root": workspace_root,
         }
         self.started.set()
         if self.block:
@@ -159,6 +161,71 @@ async def test_create_writes_meta_and_event(tmp_path: Path) -> None:
     assert session.id.startswith("sess-")
     assert manager._store.read_meta(session.id).title == "标题"
     assert collector.types() == ["session.created"]
+
+
+# create 接收 workspace_root 并存进 Session 与 meta.json；不传时为 None
+async def test_create_saves_workspace_root(tmp_path: Path) -> None:
+    manager, _ = _manager(tmp_path)
+    root = tmp_path / "projA"
+
+    session = await manager.create("one_shot", workspace_root=root)
+
+    assert session.workspace_root == str(root)
+    assert manager._store.read_meta(session.id).workspace_root == str(root)
+
+
+async def test_create_without_workspace_root(tmp_path: Path) -> None:
+    manager, _ = _manager(tmp_path)
+
+    session = await manager.create("chat")
+
+    assert session.workspace_root is None
+    assert manager._store.read_meta(session.id).workspace_root is None
+
+
+# send_message 把会话绑定的 workspace_root 传给 runner；没绑定时传 None
+async def test_send_message_passes_workspace_root_to_runner(tmp_path: Path) -> None:
+    runner = _FakeRunner()
+    manager, _ = _manager(tmp_path, runner)
+    root = tmp_path / "projA"
+
+    session = await manager.create("chat", workspace_root=root)
+    await manager.send_message(session.id, "hi")
+
+    assert runner.seen["workspace_root"] == root
+
+
+async def test_send_message_without_workspace_root_passes_none(tmp_path: Path) -> None:
+    runner = _FakeRunner()
+    manager, _ = _manager(tmp_path, runner)
+    session = await manager.create("chat")
+
+    await manager.send_message(session.id, "hi")
+
+    assert runner.seen["workspace_root"] is None
+
+
+# 未注入 loader 时，项目 skill 按 session 的 workspace_root 查找
+async def test_skill_resolution_uses_session_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    cwd_skill_dir = tmp_path / ".shiwar" / "skills"
+    cwd_skill_dir.mkdir(parents=True)
+    (cwd_skill_dir / "review.md").write_text("CWD $ARGUMENTS", encoding="utf-8")
+
+    root = tmp_path / "projA"
+    root_skill_dir = root / ".shiwar" / "skills"
+    root_skill_dir.mkdir(parents=True)
+    (root_skill_dir / "review.md").write_text("ROOT $ARGUMENTS", encoding="utf-8")
+
+    runner = _FakeRunner()
+    manager, _ = _manager(tmp_path, runner)
+    session = await manager.create("chat", workspace_root=root)
+
+    await manager.send_message(session.id, "/review src/")
+
+    assert runner.seen["system_prompt_override"] == "ROOT src/"
 
 
 # chat 一轮后进入 waiting_for_input，thread 里有本轮 user 和 assistant

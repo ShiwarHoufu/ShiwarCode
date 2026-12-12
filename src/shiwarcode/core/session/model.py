@@ -23,6 +23,8 @@ class Session:
     created_at: str
     updated_at: str
     run_ids: list[str] = field(default_factory=list)
+    # 会话绑定的工作区根目录；None 表示旧会话 / 旧客户端，回退到 daemon 的 cwd
+    workspace_root: str | None = None
 
     # 序列化为 dict，字段名就是 meta.json 里的键
     def to_dict(self) -> dict[str, Any]:
@@ -34,6 +36,7 @@ class Session:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "run_ids": list(self.run_ids),
+            "workspace_root": self.workspace_root,
         }
 
     # 从 meta.json 的 dict 构造 Session；id 缺失抛 KeyError，mode/status 非法抛 ValueError
@@ -53,4 +56,6 @@ class Session:
             created_at=str(data.get("created_at", "")),
             updated_at=str(data.get("updated_at", "")),
             run_ids=[str(x) for x in data.get("run_ids", [])],
+            # 旧 meta.json 没有该键：得到 None，按 daemon cwd 处理
+            workspace_root=str(root) if (root := data.get("workspace_root")) else None,
         )

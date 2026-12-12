@@ -19,7 +19,7 @@ class ReadFileTool(BaseTool):
     name = "read_file"
     description = (
         "Read the text content of a file. "
-        "Path must be relative to the current working directory. "
+        "Path must be relative to the workspace root. "
         "Files larger than 512 KB are truncated."
     )
     input_schema: dict[str, Any] = {
@@ -27,13 +27,13 @@ class ReadFileTool(BaseTool):
         "properties": {
             "path": {
                 "type": "string",
-                "description": "Relative path to the file (relative to current working directory).",
+                "description": "Relative path to the file (relative to the workspace root).",
             }
         },
         "required": ["path"],
     }
 
-    # workspace_root 限定可读取的范围，默认当前工作目录
+    # workspace_root 限定可读取的范围，未指定时回退到当前工作目录
     def __init__(self, workspace_root: Path | None = None) -> None:
         self._root = (workspace_root or Path.cwd()).resolve()
 
