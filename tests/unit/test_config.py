@@ -107,6 +107,42 @@ def test_unknown_dotenv_key_raises(tmp_path: Path) -> None:
         Settings(_env_file=env)
 
 
+# cwd 下的 .env 不再自动读取：别的项目的配置（甚至非法的 SHIWAR 值）都不影响
+def test_cwd_dotenv_is_not_read_automatically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    write_env(
+        tmp_path / ".env",
+        "ANTHROPIC_API_KEY=sk-ant-x\nSHIWAR_PORT=9999\nSHIWAR_MAX_STEPS=abc\n",
+    )
+    s = Settings()
+    assert s.port == 7438
+    assert s.max_steps == 20
+
+
+# 显式设置 SHIWAR_ENV_FILE 后才读取；文件里的非 SHIWAR 键被忽略
+def test_shivar_env_file_is_read_when_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = write_env(
+        tmp_path / "custom.env",
+        "SHIWAR_PORT=9001\nANTHROPIC_API_KEY=sk-ant-x\n",
+    )
+    monkeypatch.setenv("SHIWAR_ENV_FILE", str(env))
+    assert Settings().port == 9001
+
+
+# 显式指定的 .env 里，拼错的 SHIWAR_* 仍然报错
+def test_shivar_env_file_rejects_unknown_shivar_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = write_env(tmp_path / "custom.env", "SHIWAR_PORTT=9001\n")
+    monkeypatch.setenv("SHIWAR_ENV_FILE", str(env))
+    with pytest.raises(ValidationError):
+        Settings()
+
+
 def test_unknown_env_var_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SHIWAR_UNKNOWN", "x")
     monkeypatch.setenv("TOTALLY_UNRELATED", "y")

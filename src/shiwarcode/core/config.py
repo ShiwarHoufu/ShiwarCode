@@ -6,6 +6,7 @@ from typing import Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 from pydantic_settings import (
     BaseSettings,
+    DotEnvSettingsSource,
     PydanticBaseSettingsSource,
     SettingsConfigDict,
     TomlConfigSettingsSource,
@@ -36,9 +37,10 @@ class McpServerConfig(BaseModel):
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_prefix="SHIWAR_",  # .env 里的键要带前缀
-        env_file=".env",
-        extra="ignore",  # 忽略未知键
+        env_prefix="SHIWAR_",
+        # 不自动读取 cwd 下的 .env：需要时用 SHIWAR_ENV_FILE 显式指定。
+        env_file=None,
+        extra="forbid",  # TOML / 显式指定的 .env 里出现未定义键直接报错
     )
 
     host: str = "127.0.0.1"
@@ -97,7 +99,7 @@ class Settings(BaseSettings):
             seen.add(server.name)
         return self
 
-    # 声明配置来源优先级：构造参数 > 环境变量 > .env > TOML > 字段默认值
+    # 声明配置来源优先级：构造参数 > 环境变量 > .env（显式指定时）> TOML > 字段默认值
     @classmethod
     def settings_customise_sources(
         cls,
@@ -109,6 +111,21 @@ class Settings(BaseSettings):
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         config_path = Path(os.environ.get("SHIWAR_CONFIG") or _DEFAULT_CONFIG_PATH).expanduser()
         toml_settings = TomlConfigSettingsSource(settings_cls, toml_file=config_path)
+
+        # .env 只在两种情况下读取：
+        # 调用方显式传 _env_file（测试 / 库用法），或用户设置 SHIWAR_ENV_FILE。
+        env_file = os.environ.get("SHIWAR_ENV_FILE")
+        explicit_env_file = (
+            dotenv_settings.env_file
+            if isinstance(dotenv_settings, DotEnvSettingsSource)
+            else None
+        )
+        if env_file and explicit_env_file is None:
+            dotenv_settings = DotEnvSettingsSource(
+                settings_cls,
+                env_file=Path(env_file).expanduser(),
+                dotenv_filtering="match_prefix",
+            )
         return init_settings, env_settings, dotenv_settings, toml_settings
 
 

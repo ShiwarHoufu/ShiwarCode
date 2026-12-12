@@ -16,11 +16,17 @@
 
 ```bash
 uv sync
-
-# 配置 API key（.env 已被 gitignore）
-cp .env.example .env
 ```
-也可以直接设置环境变量，不写 `.env`
+
+配置 API key：
+
+```toml
+# ~/.shiwar/config.toml
+llm_model = "deepseek-flash"
+deepseek_api_key = "sk-..."
+```
+
+也可以直接设置 `SHIWAR_DEEPSEEK_API_KEY` 环境变量。
 
 ---
 
@@ -107,9 +113,11 @@ uv run shiwar-tui --replay RUN_ID    # 连接时回放某次 run 的历史事件
 
 ## 配置
 
-优先级（低 → 高）： **字段默认值 < `~/.shiwar/config.toml` < `.env` < 真实环境变量**。
+优先级（低 → 高）： **字段默认值 < `~/.shiwar/config.toml` < `.env`（仅 `SHIWAR_ENV_FILE` 显式指定时） < 真实环境变量**。
 
 环境变量统一带 `SHIWAR_` 前缀；TOML 里直接用字段名（如 `port`、`max_steps`）。`extra="forbid"`，出现未定义的键会直接启动失败。
+
+`.env` 不会自动加载。需要时用 `SHIWAR_ENV_FILE` 显式指定；该文件里只认 `SHIWAR_*` 键，
 
 TOML 示例：
 
