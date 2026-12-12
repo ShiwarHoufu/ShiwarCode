@@ -54,6 +54,43 @@ _TOPICS = [
 ]
 _RECONNECT_DELAY = 2.0
 
+# 启动 banner：5 行方块字 logo + 一行操作提示
+_LOGO_ROWS = (
+    "█████  █   █  █████  █   █   ███   ████    ████   ███   ████   █████",
+    "█      █   █    █    █   █  █   █  █   █  █      █   █  █   █  █    ",
+    "█████  █████    █    █ █ █  █████  ████   █      █   █  █   █  ████ ",
+    "    █  █   █    █    █ █ █  █   █  █ █    █      █   █  █   █  █    ",
+    "█████  █   █  █████   █ █   █   █  █  ██   ████   ███   ████   █████",
+)
+_BANNER_HINT = "输入消息开始对话  ·  Ctrl+Q 退出"
+_LOGO_START = (56, 189, 248)  # 青
+_LOGO_END = (192, 132, 252)  # 紫
+
+
+# 按比例插值出渐变色，返回 Rich 能识别的 #rrggbb
+def _logo_color(ratio: float) -> str:
+    channels = [
+        round(start + (end - start) * ratio)
+        for start, end in zip(_LOGO_START, _LOGO_END, strict=True)
+    ]
+    return "#{:02x}{:02x}{:02x}".format(*channels)
+
+
+# 生成青→紫渐变的大 logo，末尾附上灰色操作提示
+def _banner_text() -> Text:
+    width = max(len(row) for row in _LOGO_ROWS)
+    text = Text()
+    for row_index, row in enumerate(_LOGO_ROWS):
+        for column, char in enumerate(row):
+            if char == " ":
+                text.append(" ")
+                continue
+            ratio = (column + row_index * 12) / (width - 1 + 4 * 12)
+            text.append(char, style=_logo_color(ratio))
+        text.append("\n")
+    text.append(_BANNER_HINT, style="dim")
+    return text
+
 
 class ShiwarTuiApp(App[None]):
     # ShiwarCode 终端 UI：实时显示 core 的事件流，断线自动重连
@@ -69,7 +106,7 @@ class ShiwarTuiApp(App[None]):
         padding: 0 1;
     }
     #log-view { height: 1fr; }
-    #banner { height: auto; padding: 1 2 0 2; }
+    #banner { width: 1fr; height: auto; padding: 1 2 0 2; text-align: center; }
     Static.log-line { padding: 0 2; }
     /* 用户输入整行用不同底色标出，和 agent 输出区分 */
     Static.user-line {
@@ -77,11 +114,6 @@ class ShiwarTuiApp(App[None]):
         background: $surface-lighten-1;
     }
     """
-
-    _BANNER = (
-        "[bold cyan]ShiwarCode[/bold cyan]\n"
-        "[dim]输入消息开始对话  ·  Ctrl+Q 退出[/dim]"
-    )
 
     # 初始化连接参数、显示开关、当前的 LLM 流式块和还没结束的工具调用块
     def __init__(
@@ -115,11 +147,11 @@ class ShiwarTuiApp(App[None]):
         # 正在运行的子 Agent：run_id -> description，用于嵌套渲染和过滤噪音事件
         self._subagent_run_ids: dict[str, str] = {}
 
-    # 构建界面：顶部状态栏 + banner + 滚动的日志视图 + 底部输入框
+    # 构建界面：顶部状态栏 + 滚动的日志视图（banner 是首行，会随内容滚走）+ 底部输入框
     def compose(self) -> ComposeResult:
         yield Label("● connecting...", id="status")
-        yield Static(self._BANNER, id="banner")
-        yield VerticalScroll(id="log-view")
+        with VerticalScroll(id="log-view"):
+            yield Static(_banner_text(), id="banner")
         yield ChatTextArea(id="prompt", show_line_numbers=False)
 
     # 挂载后启动 socket worker，输入框先禁用

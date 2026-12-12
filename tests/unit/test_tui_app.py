@@ -42,9 +42,10 @@ from tests.conftest import wait_until
 _TOOL = {"run_id": "r1", "tool_use_id": "t1", "tool_name": "read_file"}
 
 
-# #log-view 里已经挂载的 widget，按挂载顺序
+# #log-view 里已经挂载的事件 widget，按挂载顺序；banner 是常驻首行，不计入
 def _children(app: ShiwarTuiApp) -> list[Any]:
-    return list(app.query_one("#log-view", VerticalScroll).children)
+    view = app.query_one("#log-view", VerticalScroll)
+    return [child for child in view.children if child.id != "banner"]
 
 
 # widget 上的文本内容；流结束后的 LLM 块是 Markdown，其余是没被解析的 Text
@@ -100,6 +101,19 @@ async def test_app_mounts_status_and_log_view(free_port: int) -> None:
     async with app.run_test():
         assert app.query_one("#status", Label) is not None
         assert app.query_one("#log-view", VerticalScroll) is not None
+
+
+# 启动 banner 显示大 logo 和操作提示
+async def test_banner_shows_logo_and_hint(free_port: int) -> None:
+    app = ShiwarTuiApp("127.0.0.1", free_port)
+    async with app.run_test():
+        banner = app.query_one("#banner", Static)
+        content = banner.content
+        assert isinstance(content, Text)
+        assert "█" in content.plain
+        assert "Ctrl+Q" in content.plain
+        # banner 在滚动容器里，会随日志一起滚走，而不是固定在顶部
+        assert banner.parent is app.query_one("#log-view", VerticalScroll)
 
 
 async def test_each_event_mounts_one_line(free_port: int) -> None:
