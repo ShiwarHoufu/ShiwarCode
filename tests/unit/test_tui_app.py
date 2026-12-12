@@ -1,3 +1,4 @@
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from rich.markdown import Markdown
@@ -35,7 +36,6 @@ from shiwarcode.tui.widgets import (
     PermissionSelect,
     SlashCompleteWidget,
     ToolCallBlock,
-    _param_summary,
 )
 from tests.conftest import wait_until
 
@@ -86,16 +86,6 @@ def _detail(block: ToolCallBlock) -> str:
     return _plain(block.query_one(".detail", Static).content)
 
 
-# 工具参数摘要优先展示关键字段，取不到再退化成前两个参数
-def test_param_summary_prefers_key_fields() -> None:
-    assert _param_summary("read_file", {"path": "README.md"}) == "path='README.md'"
-    assert _param_summary("bash", {"command": "echo hi", "timeout": 1}) == "command='echo hi'"
-    assert _param_summary("list_dir", {"path": "src", "max_depth": 2}) == "path='src', max_depth=2"
-    assert _param_summary("note_save", {"content": "Python 3.12"}) == "content='Python 3.12'"
-    assert _param_summary("unknown", {"a": 1, "b": 2, "c": 3}) == "a=1, b=2"
-    assert _param_summary("read_file", {}) == ""
-
-
 async def test_app_mounts_status_and_log_view(free_port: int) -> None:
     app = ShiwarTuiApp("127.0.0.1", free_port)  # 这个端口上什么都没起，worker 只会连不上
     async with app.run_test():
@@ -119,8 +109,9 @@ async def test_banner_shows_logo_and_hint(free_port: int) -> None:
 async def test_each_event_mounts_one_line(free_port: int) -> None:
     app = ShiwarTuiApp("127.0.0.1", free_port)
     async with app.run_test():
+        started = datetime(2026, 1, 1, tzinfo=UTC)
         for event in (
-            RunStartedEvent(run_id="r1", goal="g"),
+            RunStartedEvent(run_id="r1", goal="g", ts=started),
             StepStartedEvent(run_id="r1", step=1),
             StepFinishedEvent(run_id="r1", step=1),
             LlmUsageEvent(
@@ -130,7 +121,9 @@ async def test_each_event_mounts_one_line(free_port: int) -> None:
                 cache_read_input_tokens=3,
                 cache_creation_input_tokens=0,
             ),
-            RunFinishedEvent(run_id="r1", status="success", steps=1),
+            RunFinishedEvent(
+                run_id="r1", status="success", steps=1, ts=started + timedelta(seconds=2.5)
+            ),
         ):
             await app._handle_event(event)
 
@@ -139,7 +132,7 @@ async def test_each_event_mounts_one_line(free_port: int) -> None:
             "  step 1  planning...",
             "  step 1  done",
             "  usage  in=1 out=2 cache_read=3",
-            "■ success  1 steps",
+            "■ success  1 steps  2.5s",
         ]
 
 
@@ -165,7 +158,8 @@ async def test_steps_and_usage_can_be_hidden(free_port: int) -> None:
         display=TuiDisplayConfig(show_steps=False, show_usage=False),
     )
     async with app.run_test():
-        await app._handle_event(RunStartedEvent(run_id="r1", goal="g"))
+        started = datetime(2026, 1, 1, tzinfo=UTC)
+        await app._handle_event(RunStartedEvent(run_id="r1", goal="g", ts=started))
         await app._handle_event(StepStartedEvent(run_id="r1", step=1))
         await app._handle_event(
             LlmUsageEvent(
@@ -178,9 +172,13 @@ async def test_steps_and_usage_can_be_hidden(free_port: int) -> None:
             )
         )
         await app._handle_event(StepFinishedEvent(run_id="r1", step=1))
-        await app._handle_event(RunFinishedEvent(run_id="r1", status="success", steps=3))
+        await app._handle_event(
+            RunFinishedEvent(
+                run_id="r1", status="success", steps=3, ts=started + timedelta(seconds=1.2)
+            )
+        )
 
-        assert _lines(app) == ["▶ run  r1", "■ success"]
+        assert _lines(app) == ["▶ run  r1", "■ success  1.2s"]
         app._update_header("ready")
         assert "ctx:" not in _header(app).plain
 
@@ -365,7 +363,7 @@ async def test_unknown_events_are_ignored(free_port: int) -> None:
 # ---- 工具调用块 ----
 
 
-# 工具调用开始：只挂一块，摘要里只有工具名和参数，还没有结果
+# 工具调用开始：折叠摘要里只有工具名，不带参数
 async def test_tool_block_shows_only_the_summary_before_it_finishes(free_port: int) -> None:
     app = ShiwarTuiApp("127.0.0.1", free_port)
     async with app.run_test():
@@ -373,36 +371,40 @@ async def test_tool_block_shows_only_the_summary_before_it_finishes(free_port: i
 
         blocks = _tool_blocks(app)
         assert len(blocks) == 1
-        assert _summary(blocks[0]) == "  ✎ read_file  path='a.txt'"
+        assert _summary(blocks[0]) == "  ✎ read_file"
         assert "expanded" not in blocks[0].classes
 
 
-# 工具调用结束：摘要多一行结果预览和耗时，默认是折叠的
-async def test_tool_block_summary_shows_the_result_and_elapsed(free_port: int) -> None:
+# 工具调用结束：摘要仍然只有工具名，不展示参数或输出
+async def test_tool_block_summary_does_not_show_params_or_output(free_port: int) -> None:
     app = ShiwarTuiApp("127.0.0.1", free_port)
     async with app.run_test():
         await app._handle_event(ToolCallStartedEvent(**_TOOL, params={"path": "a.txt"}))
         await app._handle_event(ToolCallFinishedEvent(**_TOOL, elapsed_ms=3, output="hello"))
 
         block = _tool_blocks(app)[0]
-        assert _summary(block) == "  ✎ read_file  path='a.txt'\n  ↳ hello  3ms"
+        assert _summary(block) == "  ✎ read_file"
         assert "expanded" not in block.classes
 
 
-# 结果太长：摘要里只放预览，并提示可以点开
-async def test_long_output_is_previewed_with_a_hint(free_port: int) -> None:
+# 长输出也不进摘要，只保存在展开后的详情里
+async def test_long_output_only_appears_in_the_expanded_detail(free_port: int) -> None:
     app = ShiwarTuiApp("127.0.0.1", free_port)
-    async with app.run_test():
+    async with app.run_test() as pilot:
         await app._handle_event(ToolCallStartedEvent(**_TOOL, params={"path": "a.txt"}))
         await app._handle_event(ToolCallFinishedEvent(**_TOOL, elapsed_ms=1, output="x" * 60))
 
-        summary = _summary(_tool_blocks(app)[0])
-        assert "x" * 50 + "…" in summary
-        assert summary.endswith("▸ click to expand")
+        block = _tool_blocks(app)[0]
+        assert _summary(block) == "  ✎ read_file"
+
+        await pilot.pause()
+        await pilot.click(ToolCallBlock)
+        await pilot.pause()
+        assert "x" * 60 in _detail(block)
 
 
-# note_save 成功时摘要显示 remembered，不展示正文
-async def test_note_save_summary_shows_remembered(free_port: int) -> None:
+# note_save 也显示工具名本身，不替换成 remembered
+async def test_note_save_summary_shows_tool_name(free_port: int) -> None:
     app = ShiwarTuiApp("127.0.0.1", free_port)
     async with app.run_test():
         note = {**_TOOL, "tool_name": "note_save"}
@@ -411,13 +413,13 @@ async def test_note_save_summary_shows_remembered(free_port: int) -> None:
         )
         await app._handle_event(ToolCallFinishedEvent(**note, elapsed_ms=3, output="saved"))
 
-        assert _summary(_tool_blocks(app)[0]) == "  ✎ remembered  3ms"
+        assert _summary(_tool_blocks(app)[0]) == "  ✎ note_save"
 
 
-# 工具失败：错误信息用红色显示
-async def test_failed_tool_is_red(free_port: int) -> None:
+# 工具失败：折叠时不显示错误，展开后能看到 FAILED 和错误信息
+async def test_failed_tool_error_appears_when_expanded(free_port: int) -> None:
     app = ShiwarTuiApp("127.0.0.1", free_port)
-    async with app.run_test():
+    async with app.run_test() as pilot:
         await app._handle_event(ToolCallStartedEvent(**_TOOL, params={"path": "nope.txt"}))
         await app._handle_event(
             ToolCallFailedEvent(
@@ -426,11 +428,14 @@ async def test_failed_tool_is_red(free_port: int) -> None:
         )
 
         block = _tool_blocks(app)[0]
-        assert _summary(block).endswith("  ↳ boom  1ms")
-        content = block.query_one(".summary", Static).content
-        assert isinstance(content, Text)
-        red = [content.plain[s.start : s.end] for s in content.spans if s.style == "red"]
-        assert red == ["boom"]
+        assert _summary(block) == "  ✎ read_file"
+
+        await pilot.pause()
+        await pilot.click(ToolCallBlock)
+        await pilot.pause()
+        detail = _detail(block)
+        assert "FAILED" in detail
+        assert "boom" in detail
 
 
 # 点击展开：摘要整个隐藏，只显示完整的参数和输出；再点一次折叠回去
@@ -500,7 +505,7 @@ async def test_result_for_an_unknown_tool_use_id_is_ignored(free_port: int) -> N
             ToolCallFinishedEvent(**{**_TOOL, "tool_use_id": "t2"}, elapsed_ms=1, output="x")
         )
 
-        assert _summary(_tool_blocks(app)[0]) == "  ✎ read_file  path='a.txt'"
+        assert _summary(_tool_blocks(app)[0]) == "  ✎ read_file"
 
 
 # 参数和输出里的 [bold] 之类不会被当成 Rich 标记
@@ -516,9 +521,7 @@ async def test_tool_text_is_not_interpreted_as_markup(free_port: int) -> None:
         await pilot.click(ToolCallBlock)
         await pilot.pause()
 
-        assert _summary(block) == (
-            "  ✎ read_file  path='[bold]p[/bold]'\n  ↳ [red]o[/red]  1ms"
-        )
+        assert _summary(block) == "  ✎ read_file"
         assert "[bold]p[/bold]" in _detail(block)
         assert "[red]o[/red]" in _detail(block)
 

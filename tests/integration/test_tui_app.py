@@ -142,8 +142,7 @@ async def test_tui_shows_an_expandable_tool_block(free_port: int, tmp_path: Path
             blocks = list(tui.query(ToolCallBlock))
             assert len(blocks) == 1
             summary = str(blocks[0].query_one(".summary", Static).content)
-            assert "read_file" in summary
-            assert "hello from file" in summary
+            assert summary == "  ✎ read_file"
 
             await pilot.pause()
             await pilot.click(ToolCallBlock)
@@ -236,7 +235,13 @@ async def test_tui_permission_allow(free_port: int, tmp_path: Path) -> None:
             tool_blocks = list(tui.query(ToolCallBlock))
             assert len(tool_blocks) == 1
             summary = str(tool_blocks[0].query_one(".summary", Static).content)
-            assert "hi" in summary
+            assert summary == "  ✎ bash"
+
+            await pilot.pause()
+            await pilot.click(ToolCallBlock)
+            await pilot.pause()
+            detail = str(tool_blocks[0].query_one(".detail", Static).content)
+            assert "hi" in detail
 
 
 # 真实 core：按 n 拒绝，工具不执行，模型拿到 permission_denied 后收尾
@@ -264,4 +269,10 @@ async def test_tui_permission_deny(free_port: int, tmp_path: Path) -> None:
             tool_blocks = list(tui.query(ToolCallBlock))
             assert len(tool_blocks) == 1
             summary = str(tool_blocks[0].query_one(".summary", Static).content)
-            assert "Permission denied by user" in summary
+            assert summary == "  ✎ bash"
+
+            await pilot.pause()
+            await pilot.click(ToolCallBlock)
+            await pilot.pause()
+            detail = str(tool_blocks[0].query_one(".detail", Static).content)
+            assert "Permission denied by user" in detail

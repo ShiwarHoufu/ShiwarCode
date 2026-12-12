@@ -10,38 +10,10 @@ from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Static, TextArea
 
-_PARAMS_PREVIEW = 60  # 摘要里参数预览的最大字符数
-_OUTPUT_PREVIEW = 50  # 摘要里结果预览的最大字符数
-
-# 摘要里优先展示的关键参数；取不到再退化成前两个参数
-_SUMMARY_KEYS: dict[str, tuple[str, ...]] = {
-    "read_file": ("path",),
-    "write_file": ("path",),
-    "list_dir": ("path", "max_depth"),
-    "bash": ("command",),
-    "note_save": ("content",),
-}
-
-
-# 超长文本截断成预览，后面加省略号
-def _preview(text: str, limit: int) -> str:
-    return text[:limit] + "…" if len(text) > limit else text
-
 
 # 每行前面缩进四个空格，让多行输出在展开视图里对齐
 def _indent(text: str) -> str:
     return "\n".join(f"    {line}" for line in text.splitlines())
-
-
-# 从工具参数里挑最适合摘要展示的字段，避免整段 JSON 占满一行
-def _param_summary(
-    tool_name: str, params: dict[str, Any], max_len: int = _PARAMS_PREVIEW
-) -> str:
-    keys = _SUMMARY_KEYS.get(tool_name, ())
-    parts = [f"{key}={params[key]!r}" for key in keys if key in params]
-    if not parts:
-        parts = [f"{key}={value!r}" for key, value in list(params.items())[:2]]
-    return _preview(", ".join(parts), max_len)
 
 
 class LLMStreamBlock(Static):
@@ -97,36 +69,16 @@ class ToolCallBlock(Widget):
         yield Static(self._summary(), classes="summary")
         yield Static(Text(""), classes="detail")
 
-    # 生成摘要文本：工具名 + 关键参数；结束后再加一行结果预览和耗时
+    # 折叠时只显示工具名；参数、输出和耗时点击后再展开查看
     def _summary(self) -> Text:
-        if self._tool_name == "note_save" and self._finished and not self._is_error:
-            return Text.assemble(
-                ("  ✎ ", "yellow"),
-                ("remembered", "green"),
-                f"  {self._elapsed_ms}ms",
-            )
+        return Text.assemble(("  ✎ ", "yellow"), (self._tool_name, "bold"))
 
-        line = Text.assemble(("  ✎ ", "yellow"), (self._tool_name, "bold"))
-        params_pre = _param_summary(self._tool_name, self._params)
-        if params_pre:
-            line.append("  ")
-            line.append(params_pre, style="dim")
-        if self._finished:
-            color = "red" if self._is_error else "dim"
-            hint = "  ▸ click to expand" if len(self._output) > _OUTPUT_PREVIEW else ""
-            line.append("\n  ↳ ")
-            line.append(_preview(self._output, _OUTPUT_PREVIEW), style=color)
-            line.append(f"  {self._elapsed_ms}ms", style="dim")
-            line.append(hint, style="dim")
-        return line
-
-    # 工具调用结束：回填结果并刷新摘要
+    # 工具调用结束：回填结果；摘要保持工具名不变，展开时才展示详情
     def set_result(self, output: str, elapsed_ms: int, *, is_error: bool = False) -> None:
         self._output = output
         self._elapsed_ms = elapsed_ms
         self._is_error = is_error
         self._finished = True
-        self.query_one(".summary", Static).update(self._summary())
 
     # 点击切换展开 / 折叠；还没结束的工具调用不能展开（结果还没回来）
     def on_click(self) -> None:
@@ -138,6 +90,8 @@ class ToolCallBlock(Widget):
         detail = Text()
         detail.append("  ✎ ", style="yellow")
         detail.append(self._tool_name, style="bold")
+        if self._is_error:
+            detail.append("  FAILED", style="bold red")
         detail.append(f"  {self._elapsed_ms}ms\n\n", style="dim")
         detail.append("params:\n", style="dim")
         detail.append(f"    {self._params_full}\n\n")

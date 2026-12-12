@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -140,6 +141,8 @@ class ShiwarTuiApp(App[None]):
         self._busy = False
         self._header_state = "connecting"
         self._last_context_pct: float = 0.0
+        # 每个 run 的开始时间：用事件自带的 ts 计算耗时，回放历史时同样准确
+        self._run_started_at: dict[str, datetime] = {}
         # 斜杠补全候选：本地 /compact + core 返回的 skill
         self._slash_items: list[tuple[str, str]] = [
             ("compact", "compress context window")
@@ -555,6 +558,7 @@ class ShiwarTuiApp(App[None]):
                 self._session_id = None
                 self._busy = False
                 self._last_context_pct = 0.0
+                self._run_started_at.clear()
                 self._subagent_run_ids.clear()
                 self._remove_slash_popup()
                 self._break_llm()  # 断线后收到的第一个 token 另起一块，不接在半句话后面
@@ -659,6 +663,7 @@ class ShiwarTuiApp(App[None]):
         # 每一行都用 Text 拼：Text 不会被当成 Rich 标记解析，token 里出现 [bold] 也不会出问题
         line: Text | None = None
         if isinstance(event, RunStartedEvent):
+            self._run_started_at[event.run_id] = event.ts
             # goal 就是用户刚提交的内容，日志里已经用 "> ..." 打印过，这里不再重复
             line = Text.assemble(("▶ run", "bold blue"))
             if self._display_config.show_run_id:
@@ -692,6 +697,10 @@ class ShiwarTuiApp(App[None]):
             line = Text.assemble(("■ ", color), event.status)
             if self._display_config.show_steps:
                 line.append(f"  {event.steps} steps")
+            started_at = self._run_started_at.pop(event.run_id, None)
+            if started_at is not None:
+                elapsed = max(0.0, (event.ts - started_at).total_seconds())
+                line.append(f"  {elapsed:.1f}s", style="dim")
         elif isinstance(event, ContextCompactedEvent):
             self._last_context_pct = 0.0
             self._update_header(self._header_state)
